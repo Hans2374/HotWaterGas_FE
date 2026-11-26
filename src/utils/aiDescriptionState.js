@@ -23,6 +23,11 @@
  *   * a draft lives apart from the product form, and reaches it only
  *     through an explicit apply;
  *   * an edited draft must never be replaced without a confirmation;
+ *   * a **retry** replaces the edited draft just as surely as a
+ *     regeneration does, so it needs the same confirmation — and the
+ *     confirmation must remember *which* action was asked for;
+ *   * a **permanent discard** deletes the saved translation from the
+ *     server, so it is confirmed too — the action cannot be undone;
  *   * a response for an old product name or an old Steam selection must
  *     never replace the current draft;
  *   * a discarded draft must leave the product form exactly as it was;
@@ -42,6 +47,8 @@
  *   translation: object|null,
  *   text: string,
  *   isConfirmingReplace: boolean,
+ *   isConfirmingRetry: boolean,
+ *   isConfirmingDiscard: boolean,
  *   chosenPlatform: string|null
  * }}
  */
@@ -49,6 +56,8 @@ export const createAiDescriptionState = () => ({
   translation: null,
   text: '',
   isConfirmingReplace: false,
+  isConfirmingRetry: false,
+  isConfirmingDiscard: false,
   chosenPlatform: null
 });
 
@@ -88,6 +97,8 @@ export const installAiDescriptionTranslation = (state, translation, text) => ({
   translation,
   text: typeof text === 'string' ? text : '',
   isConfirmingReplace: false,
+  isConfirmingRetry: false,
+  isConfirmingDiscard: false,
   chosenPlatform: null
 });
 
@@ -106,6 +117,8 @@ export const discardAiDescription = (state) => ({
   translation: null,
   text: '',
   isConfirmingReplace: false,
+  isConfirmingRetry: false,
+  isConfirmingDiscard: false,
   chosenPlatform: null
 });
 
@@ -129,7 +142,49 @@ export const editAiDescriptionText = (state, text) => ({
  */
 export const requestAiDescriptionReplaceConfirmation = (state) => ({
   ...state,
-  isConfirmingReplace: true
+  isConfirmingReplace: true,
+  isConfirmingRetry: false,
+  isConfirmingDiscard: false
+});
+
+/**
+ * Ask for confirmation before permanently discarding the saved draft.
+ *
+ * The discard deletes the translation from the server, and it cannot be
+ * undone. It is therefore confirmed, and the confirmation states what
+ * is lost and what is kept.
+ *
+ * @param {object} state
+ * @returns {object} The next state.
+ */
+export const requestAiDescriptionDiscardConfirmation = (state) => ({
+  ...state,
+  isConfirmingReplace: false,
+  isConfirmingRetry: false,
+  isConfirmingDiscard: true
+});
+
+/**
+ * Ask for confirmation before retrying a job that holds an edited
+ * draft.
+ *
+ * A retry replaces the visible translation and the administrator's
+ * edits exactly as a regeneration does — the replacement job carries no
+ * draft — so the retry path needs the same confirmation the
+ * regeneration path already has.
+ *
+ * The two confirmations are **distinct flags** rather than one flag
+ * with a value, so the panel can word each of them for the action it
+ * is actually about to take.
+ *
+ * @param {object} state
+ * @returns {object} The next state.
+ */
+export const requestAiDescriptionRetryConfirmation = (state) => ({
+  ...state,
+  isConfirmingReplace: false,
+  isConfirmingRetry: true,
+  isConfirmingDiscard: false
 });
 
 /**
@@ -142,7 +197,41 @@ export const requestAiDescriptionReplaceConfirmation = (state) => ({
  */
 export const cancelAiDescriptionReplaceConfirmation = (state) => ({
   ...state,
-  isConfirmingReplace: false
+  isConfirmingReplace: false,
+  isConfirmingRetry: false,
+  isConfirmingDiscard: false
+});
+
+/**
+ * The administrator declined to retry the job.
+ *
+ * The draft and its edits are untouched, and the job is untouched: no
+ * replacement job is created.
+ *
+ * @param {object} state
+ * @returns {object} The next state.
+ */
+export const cancelAiDescriptionRetryConfirmation = (state) => ({
+  ...state,
+  isConfirmingReplace: false,
+  isConfirmingRetry: false,
+  isConfirmingDiscard: false
+});
+
+/**
+ * The administrator declined the permanent discard.
+ *
+ * The draft, its edits and the persisted translation all survive. The
+ * request is never sent when the confirmation is declined.
+ *
+ * @param {object} state
+ * @returns {object} The next state.
+ */
+export const cancelAiDescriptionDiscardConfirmation = (state) => ({
+  ...state,
+  isConfirmingReplace: false,
+  isConfirmingRetry: false,
+  isConfirmingDiscard: false
 });
 
 /**
@@ -157,6 +246,42 @@ export const cancelAiDescriptionReplaceConfirmation = (state) => ({
 export const confirmAiDescriptionReplace = (state) => ({
   ...state,
   isConfirmingReplace: false,
+  isConfirmingRetry: false,
+  isConfirmingDiscard: false,
+  chosenPlatform: null
+});
+
+/**
+ * The administrator confirmed the retry.
+ *
+ * The platform choice is reset, because the replacement job carries a
+ * different platform list.
+ *
+ * @param {object} state
+ * @returns {object} The next state.
+ */
+export const confirmAiDescriptionRetry = (state) => ({
+  ...state,
+  isConfirmingReplace: false,
+  isConfirmingRetry: false,
+  isConfirmingDiscard: false,
+  chosenPlatform: null
+});
+
+/**
+ * The administrator confirmed the permanent discard.
+ *
+ * The platform choice is reset, because the discarded result carried a
+ * different platform list.
+ *
+ * @param {object} state
+ * @returns {object} The next state.
+ */
+export const confirmAiDescriptionDiscard = (state) => ({
+  ...state,
+  isConfirmingReplace: false,
+  isConfirmingRetry: false,
+  isConfirmingDiscard: false,
   chosenPlatform: null
 });
 

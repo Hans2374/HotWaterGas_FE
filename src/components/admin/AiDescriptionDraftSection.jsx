@@ -10,7 +10,9 @@ import {
   Languages,
   ShieldAlert,
   Monitor,
-  CalendarDays
+  CalendarDays,
+  Trash2,
+  RotateCcw
 } from 'lucide-react';
 import {
   collectAiDescriptionWarnings,
@@ -144,6 +146,26 @@ const QUEUED_MESSAGE = 'Waiting for the generation worker. This can take a while
 const CANCELLED_MESSAGE = 'The generation was cancelled.';
 
 /**
+ * The explanation shown when the draft editor is read-only.
+ *
+ * The backend refuses a draft save for a job that is not `Completed`, so
+ * an edit made under a `Failed` or `Cancelled` job could never be
+ * stored. The editor says so plainly, and points at the action that
+ * *can* recover the situation.
+ */
+const DRAFT_READ_ONLY_MESSAGE =
+  'Editing is unavailable: this generation did not complete successfully, so edits cannot be saved. Use "Try again" to generate a new translation.';
+
+/**
+ * The explanation shown when a permanent discard failed.
+ *
+ * The wording is explicit that the draft is still there: a rejected
+ * discard must never look like a successful one.
+ */
+const DISCARD_FAILED_MESSAGE =
+  'The translation could not be discarded, so it is still saved on the server.';
+
+/**
  * The message shown when a cancellation has been requested but the
  * backend has not yet confirmed a terminal cancellation.
  *
@@ -254,11 +276,19 @@ export const AiDescriptionDraftSection = ({
   hasSteamSelection = false,
   hasEditedDraft = false,
   isConfirmingReplace = false,
+  isConfirmingRetry = false,
+  isConfirmingDiscard = false,
   selectedPlatform = null,
   onPlatformSelect,
   onRequestReplace,
   onConfirmReplace,
   onCancelReplace,
+  onRequestRetry,
+  onConfirmRetry,
+  onCancelRetry,
+  onRequestDiscard,
+  onConfirmDiscard,
+  onCancelDiscard,
   isDisabled = false,
   jobStatus = null,
   jobStage = null,
@@ -271,10 +301,23 @@ export const AiDescriptionDraftSection = ({
   jobElapsedMs = null,
   draftSaveState = 'idle',
   draftSaveExhausted = false,
+  isDraftEditable = true,
+  isDiscarding = false,
+  discardError = null,
   onCancelJob,
   onRetryJob,
   canRetry = false,
-  isCancelling = false
+  isCancelling = false,
+  /**
+   * Whether this panel is rendered inside the merged
+   * "Steam Game Search & AI Description" card.
+   *
+   * When it is embedded, the panel drops its own card boundary and its
+   * own heading: the merged card owns the heading, and a second border
+   * inside the card would break the single-card silhouette the redesign
+   * asks for. The panel's *content* is unchanged either way.
+   */
+  embedded = false
 }) => {
   const meta = useMemo(() => extractAiDescriptionMeta(translation), [translation]);
   const source = useMemo(() => extractAiDescriptionSource(translation), [translation]);
@@ -344,6 +387,48 @@ export const AiDescriptionDraftSection = ({
   };
 
   /**
+   * The retry click.
+   *
+   * A retry replaces the visible translation and the administrator's
+   * edits exactly as a regeneration does — the replacement job carries
+   * no draft — so it needs the same confirmation the regeneration path
+   * already has.
+   */
+  const handleRetryClick = () => {
+    if (hasEditedDraft) {
+      onRequestRetry();
+      return;
+    }
+
+    onRetryJob();
+  };
+
+  /**
+   * Whether the regenerate control is offered.
+   *
+   * It is offered whenever a translation is visible. While a job is
+   * running it reports the busy state rather than sitting there as a
+   * dead control.
+   */
+  const showRegenerate = hasTranslation;
+
+  /**
+   * The discard click.
+   *
+   * The discard is permanent: it deletes the saved translation from the
+   * server, and it cannot be undone. It is therefore confirmed, and the
+   * confirmation says exactly what is lost and what is kept.
+   */
+  const handleDiscardClick = () => {
+    if (onRequestDiscard) {
+      onRequestDiscard();
+      return;
+    }
+
+    onDismiss();
+  };
+
+  /**
    * The visible save-state line.
    *
    * @returns {string|null} The line, or null when there is nothing to say.
@@ -364,27 +449,40 @@ export const AiDescriptionDraftSection = ({
    */
   const elapsedLine = formatElapsed(jobElapsedMs);
 
-  return (
-    <section className="form-card ai-description-draft-card">
-      <div className="ai-draft-header">
-        <h3 className="form-card-title ai-draft-title">
-          <Sparkles size={15} aria-hidden="true" />
-          AI Description Translation
-        </h3>
-        <span className="ai-draft-hint">
-          Translates the Steam store description into Vietnamese. Reviewed by you before it
-          reaches the product.
-        </span>
-      </div>
+  /**
+   * The panel's own heading.
+   *
+   * The merged card carries the single heading for both panels, so the
+   * embedded rendering drops this one. The explanatory line is kept: it
+   * is still the only place that says the translation is reviewed before
+   * it reaches the product.
+   */
+  const header = embedded ? null : (
+    <div className="ai-draft-header">
+      <h3 className="form-card-title ai-draft-title">
+        <Sparkles size={15} aria-hidden="true" />
+        AI Description Translation
+      </h3>
+      <span className="ai-draft-hint">
+        Translates the Steam store description into Vietnamese. Reviewed by you before it
+        reaches the product.
+      </span>
+    </div>
+  );
+
+  const panel = (
+    <>
+      {header}
 
       {/* ── Controls ─────────────────────────────────────────────────────── */}
       <div className="ai-draft-controls">
-        {hasTranslation ? (
+        {showRegenerate ? (
           <button
             type="button"
             className="btn btn-secondary"
             onClick={handleRegenerateClick}
             disabled={isBusy || isDisabled}
+            title="Starts a brand-new translation request. The current result stays in the job history."
           >
             {isBusy ? (
               <Loader2 size={14} className="ai-spin" aria-hidden="true" />
@@ -399,6 +497,7 @@ export const AiDescriptionDraftSection = ({
             className="btn btn-primary"
             onClick={onGenerate}
             disabled={isBusy || isDisabled}
+            title="Starts a brand-new translation request for the selected Steam game."
           >
             {isBusy ? (
               <Loader2 size={14} className="ai-spin" aria-hidden="true" />
@@ -409,47 +508,85 @@ export const AiDescriptionDraftSection = ({
           </button>
         )}
 
-        {hasTranslation && (
+        {/* The permanent discard. It uses the destructive styling, so it
+            can never be mistaken for the neutral Cancel control, and it
+            is hidden while a job is running — a discard that cannot stop
+            the running job would be misleading. */}
+        {hasTranslation && !isBusy && (
           <button
             type="button"
-            className="btn btn-secondary"
-            onClick={onDismiss}
-            disabled={isBusy || isDisabled}
+            className="btn btn-danger"
+            onClick={handleDiscardClick}
+            disabled={isDisabled || isDiscarding}
+            title="Permanently deletes the saved translation from the server. The job record stays in the job history."
           >
-            <X size={14} aria-hidden="true" />
-            Discard
+            {isDiscarding ? (
+              <Loader2 size={14} className="ai-spin" aria-hidden="true" />
+            ) : (
+              <Trash2 size={14} aria-hidden="true" />
+            )}
+            {isDiscarding ? 'Discarding...' : 'Discard translation'}
           </button>
         )}
 
         {/* The cancellation control. It is offered while a job is
             running, and it is disabled while the cancellation request
-            is in flight. */}
+            is in flight. It stops the *job*; it never deletes
+            anything, which is what separates it from the Discard
+            control. */}
         {jobStatus && jobStatus !== 'Completed' && jobStatus !== 'Failed' && jobStatus !== 'Cancelled' && (
           <button
             type="button"
             className="btn btn-secondary"
             onClick={onCancelJob}
             disabled={isCancelling || jobCancelRequested || isDisabled}
+            title="Stops the running generation. It does not delete the translation."
           >
             <X size={14} aria-hidden="true" />
             {jobCancelRequested ? 'Cancellation requested' : 'Cancel'}
           </button>
         )}
 
-        {/* The retry control. It is offered only for a terminal job,
-            because a retry creates a *new* job. */}
+        {/* The retry control. It creates a *replacement* job that is
+            linked to this one, so the attempt history is preserved. It
+            uses its own icon, so it can never be mistaken for the
+            regenerate control, and it is offered for the terminal
+            states a retry can actually recover from. */}
         {canRetry && (
           <button
             type="button"
             className="btn btn-secondary"
-            onClick={onRetryJob}
+            onClick={handleRetryClick}
             disabled={isBusy || isDisabled}
+            title="Starts a new job that replaces this one, so the attempt history is kept."
           >
-            <RefreshCw size={14} aria-hidden="true" />
+            <RotateCcw size={14} aria-hidden="true" />
             Try again
           </button>
         )}
       </div>
+
+      {/* ── What the two "again" controls do differently ─────────────────── */}
+      {canRetry && (
+        <p className="ai-draft-status ai-draft-action-hint">
+          <Info size={14} aria-hidden="true" />
+          <span>
+            {hasTranslation ? (
+              <>
+                <strong>Regenerate Translation</strong> starts an unrelated new request and
+                leaves this job in the history. <strong>Try again</strong> continues this job as a
+                replacement, so the attempt chain is kept.
+              </>
+            ) : (
+              <>
+                <strong>Translate Steam Description</strong> starts an unrelated new request.
+                <strong>Try again</strong> continues this job as a replacement, so the attempt
+                chain is kept.
+              </>
+            )}
+          </span>
+        </p>
+      )}
 
       {/* ── The busy state ───────────────────────────────────────────────── */}
       {isBusy && (
@@ -496,6 +633,16 @@ export const AiDescriptionDraftSection = ({
         <p className="ai-draft-status" role="status" aria-live="polite">
           <Info size={14} aria-hidden="true" />
           {CANCELLED_MESSAGE}
+        </p>
+      )}
+
+      {/* The read-only explanation is also shown when there is no
+          translation to review, so the administrator is always told why
+          the editor is unavailable. */}
+      {!isDraftEditable && !hasTranslation && (jobStatus === 'Failed' || jobStatus === 'Cancelled') && (
+        <p className="ai-draft-status ai-draft-readonly-note" role="status" aria-live="polite">
+          <Info size={14} aria-hidden="true" />
+          {DRAFT_READ_ONLY_MESSAGE}
         </p>
       )}
 
@@ -546,7 +693,8 @@ export const AiDescriptionDraftSection = ({
             )}
             {error.status === 502 && (
               <p className="ai-draft-error-detail">
-                Steam or the translation service could not be reached. This is usually temporary.
+                The AI returned an invalid or incomplete response, or Steam could not be reached.
+                You can try again — nothing was changed.
               </p>
             )}
             {error.status === 503 && (
@@ -582,6 +730,17 @@ export const AiDescriptionDraftSection = ({
         </p>
       )}
 
+      {/* ── The discard failure ─────────────────────────────────────────── */}
+      {discardError && (
+        <div className="ai-draft-error" role="alert">
+          <AlertTriangle size={15} aria-hidden="true" />
+          <div>
+            <p className="ai-draft-error-message">{discardError.message}</p>
+            <p className="ai-draft-error-detail">{DISCARD_FAILED_MESSAGE}</p>
+          </div>
+        </div>
+      )}
+
       {/* ── Regenerate confirmation ──────────────────────────────────────── */}
       {isConfirmingReplace && (
         <div className="ai-description-confirm" role="alertdialog" aria-label="Replace edited translation">
@@ -614,6 +773,71 @@ export const AiDescriptionDraftSection = ({
         </div>
       )}
 
+      {/* ── Retry confirmation ──────────────────────────────────────────── */}
+      {isConfirmingRetry && (
+        <div className="ai-description-confirm" role="alertdialog" aria-label="Replace edited translation with a retry">
+          <AlertTriangle size={15} aria-hidden="true" />
+          <div className="ai-description-confirm-body">
+            <p className="ai-description-confirm-title">Replace your edited translation?</p>
+            <p className="ai-description-confirm-text">
+              You edited the translated text. Trying again replaces it with a fresh translation
+              and your edits are lost.
+            </p>
+            <div className="ai-description-confirm-actions">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={onCancelRetry}
+                disabled={isBusy || isDisabled}
+              >
+                Keep My Edit
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={onConfirmRetry}
+                disabled={isBusy || isDisabled}
+              >
+                Try again
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── The permanent discard confirmation ───────────────────────────── */}
+      {isConfirmingDiscard && (
+        <div className="ai-description-confirm ai-description-confirm-danger" role="alertdialog" aria-label="Discard the saved translation">
+          <AlertTriangle size={15} aria-hidden="true" />
+          <div className="ai-description-confirm-body">
+            <p className="ai-description-confirm-title">Discard the saved translation?</p>
+            <p className="ai-description-confirm-text">
+              This permanently deletes the translated text and your edits from the server. It
+              will not come back when you reload this page. The job itself stays in your job
+              history with its status and timestamps.
+            </p>
+            <div className="ai-description-confirm-actions">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={onCancelDiscard}
+                disabled={isBusy || isDisabled}
+              >
+                Keep It
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                onClick={onConfirmDiscard}
+                disabled={isBusy || isDisabled}
+              >
+                Discard permanently
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* ── Translation review ───────────────────────────────────────────── */}
       {hasTranslation && (
         <div className="ai-draft-body">
@@ -629,7 +853,19 @@ export const AiDescriptionDraftSection = ({
               onChange={(event) => onDraftTextChange(event.target.value)}
               rows={10}
               disabled={isBusy}
+              readOnly={!isDraftEditable}
+              aria-readonly={!isDraftEditable}
             />
+
+            {/* The editor is read-only when the current job cannot
+                accept a draft update. The reason is stated plainly, and
+                the recovery action is named. */}
+            {!isDraftEditable && (
+              <p className="ai-draft-status ai-draft-readonly-note" role="status" aria-live="polite">
+                <Info size={14} aria-hidden="true" />
+                {DRAFT_READ_ONLY_MESSAGE}
+              </p>
+            )}
 
             {/* The save-state line. It is a polite live region, so a
                 screen reader announces the change without interrupting
@@ -856,6 +1092,16 @@ export const AiDescriptionDraftSection = ({
           </div>
         </div>
       )}
+    </>
+  );
+
+  if (embedded) {
+    return <div className="ai-draft-embedded">{panel}</div>;
+  }
+
+  return (
+    <section className="form-card ai-description-draft-card">
+      {panel}
     </section>
   );
 };

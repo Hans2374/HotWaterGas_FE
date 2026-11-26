@@ -26,6 +26,8 @@ import {
   isTerminalAiJob,
   isTerminalAiJobStatus,
   readAiJobTranslationText,
+  selectReconciledAiJob,
+  selectRestoredAiJob,
   startAiJobCancel,
   startAiJobDraftSave,
   startAiJobRestore,
@@ -527,4 +529,181 @@ test('a backend message is preferred over the fallback', () => {
     'You already have a description generation in progress.',
     'the backend message is shown'
   );
+});
+
+/* ── The live-session reconciliation ──────────────────────────────────── */
+
+/**
+ * The tracked job's id, used across the reconciliation tests.
+ */
+const TRACKED_ID = '11111111-1111-1111-1111-111111111111';
+
+test('a live reconciliation installs the tracked job that failed', () => {
+  // The backend drops a terminal job from `activeJob`, so the failed job
+  // survives only in the recent-jobs list. The client is watching it, so
+  // the failure must be installed.
+  const failed = job({
+    status: 'Failed',
+    errorCode: 'UpstreamUnavailable',
+    errorMessage: 'The AI service could not be reached.',
+    startedAt: '2024-01-16T10:00:00Z',
+    completedAt: '2024-01-16T10:09:30Z'
+  });
+
+  const reconciled = selectReconciledAiJob({ activeJob: null, jobs: [failed] }, TRACKED_ID);
+
+  assert.ok(reconciled, 'the failed job is reconciled');
+  assert.equal(reconciled.status, AI_JOB_STATUSES.Failed, 'the failure is recognised');
+  assert.equal(reconciled.errorCode, 'UpstreamUnavailable', 'the error code is carried');
+});
+
+test('a live reconciliation installs the tracked job that was cancelled', () => {
+  const cancelled = job({
+    status: 'Cancelled',
+    startedAt: '2024-01-16T10:00:00Z',
+    completedAt: '2024-01-16T10:02:00Z'
+  });
+
+  const reconciled = selectReconciledAiJob({ activeJob: null, jobs: [cancelled] }, TRACKED_ID);
+
+  assert.ok(reconciled, 'the cancelled job is reconciled');
+  assert.equal(reconciled.status, AI_JOB_STATUSES.Cancelled, 'the cancellation is recognised');
+});
+
+test('a live reconciliation applies the terminal state to the tracked job', () => {
+  // The full path: the reconciled job is folded into the state, so the
+  // stale `Processing` status is replaced by the terminal one.
+  let state = succeedAiJobFetch(createAiJobState(), job({
+    status: 'Processing',
+    startedAt: '2024-01-16T10:00:00Z'
+  }));
+
+  const failed = job({
+    status: 'Failed',
+    errorCode: 'UpstreamUnavailable',
+    errorMessage: 'The AI service could not be reached.',
+    startedAt: '2024-01-16T10:00:00Z',
+    completedAt: '2024-01-16T10:09:30Z'
+  });
+
+  const reconciled = selectReconciledAiJob({ activeJob: null, jobs: [failed] }, state.jobId);
+  state = succeedAiJobFetch(state, reconciled);
+
+  assert.equal(state.status, AI_JOB_STATUSES.Failed, 'the state is terminal');
+  assert.equal(hasActiveAiJob(state), false, 'the job is no longer active');
+  assert.equal(isTerminalAiJob(state), true, 'the job is terminal');
+  assert.equal(state.errorCode, 'UpstreamUnavailable', 'the error code is shown');
+});
+
+test('the elapsed time freezes when the job fails', () => {
+  // The growing elapsed time was the visible symptom of the stale
+  // `Processing` state: it is derived from the current time. A terminal
+  // job is measured against the backend's completion time instead.
+  const failed = job({
+    status: 'Failed',
+    startedAt: '2024-01-16T10:00:00Z',
+    completedAt: '2024-01-16T10:09:30Z'
+  });
+
+  const reconciled = selectReconciledAiJob({ activeJob: null, jobs: [failed] }, TRACKED_ID);
+  const state = succeedAiJobFetch(createAiJobState(), reconciled);
+
+  assert.equal(aiJobElapsedMs(state, Date.parse('2024-01-16T12:00:00Z')), 570000,
+    'the elapsed time is the backend duration, not the wall clock');
+});
+
+test('an unrelated historical terminal job is not applied to the tracked job', () => {
+  // The recent-jobs list is ordered newest-first and holds up to ten
+  // historical jobs. A different job's failure must never be mistaken
+  // for the tracked job's outcome.
+  const historical = job({
+    id: '99999999-9999-9999-9999-999999999999',
+    status: 'Failed',
+    errorCode: 'SomeEarlierFailure'
+  });
+
+  const reconciled = selectReconciledAiJob(
+    { activeJob: null, jobs: [historical] },
+    TRACKED_ID
+  );
+
+  assert.equal(reconciled, null, 'no job is reconciled when the tracked job is absent');
+});
+
+test('a historical job listed before the tracked job does not shadow it', () => {
+  // The tracked job is not necessarily the newest one in the list, so
+  // the match is by id and not by position.
+  const historical = job({
+    id: '99999999-9999-9999-9999-999999999999',
+    status: 'Failed',
+    errorCode: 'SomeEarlierFailure'
+  });
+  const tracked = job({
+    id: TRACKED_ID,
+    status: 'Cancelled',
+    completedAt: '2024-01-16T10:02:00Z'
+  });
+
+  const reconciled = selectReconciledAiJob(
+    { activeJob: null, jobs: [historical, tracked] },
+    TRACKED_ID
+  );
+
+  assert.ok(reconciled, 'the tracked job is reconciled');
+  assert.equal(reconciled.id, TRACKED_ID, 'the tracked job is the one that is reconciled');
+  assert.equal(reconciled.status, AI_JOB_STATUSES.Cancelled, 'its own status is applied');
+  assert.equal(reconciled.errorCode, null, 'the historical job’s error is not applied');
+});
+
+test('a live reconciliation prefers the active job', () => {
+  const active = job({ status: 'Processing' });
+  const historical = job({
+    id: '99999999-9999-9999-9999-999999999999',
+    status: 'Failed'
+  });
+
+  const reconciled = selectReconciledAiJob(
+    { activeJob: active, jobs: [historical] },
+    TRACKED_ID
+  );
+
+  assert.equal(reconciled.status, AI_JOB_STATUSES.Processing, 'the active job wins');
+});
+
+test('a live reconciliation without a tracked job keeps the restore rules', () => {
+  // Without a tracked job the response is a page-load restoration, so
+  // the restore semantics apply unchanged.
+  const failed = job({ status: 'Failed' });
+  const completed = job({ id: '22222222-2222-2222-2222-222222222222', status: 'Completed' });
+
+  assert.equal(selectReconciledAiJob({ activeJob: null, jobs: [failed] }, null), null,
+    'a failed job is not installed without a tracked job');
+  assert.equal(selectReconciledAiJob({ activeJob: null, jobs: [completed] }, null), completed,
+    'a completed job is still restored');
+  assert.equal(selectReconciledAiJob({ activeJob: null, jobs: [failed] }), null,
+    'an absent tracked job behaves like a restore');
+});
+
+test('a live reconciliation of an empty response reconciles nothing', () => {
+  assert.equal(selectReconciledAiJob({ activeJob: null, jobs: [] }, TRACKED_ID), null,
+    'nothing is reconciled');
+  assert.equal(selectReconciledAiJob(null, TRACKED_ID), null,
+    'a missing response reconciles nothing');
+});
+
+test('the page-load restoration still discards a failed or cancelled job', () => {
+  // The restore semantics are unchanged: a dead job carries no draft, so
+  // a fresh page must show a clean form.
+  assert.equal(selectRestoredAiJob({ activeJob: null, jobs: [job({ status: 'Failed' })] }), null,
+    'a failed job is not restored');
+  assert.equal(selectRestoredAiJob({ activeJob: null, jobs: [job({ status: 'Cancelled' })] }), null,
+    'a cancelled job is not restored');
+});
+
+test('the page-load restoration still restores a completed job', () => {
+  const completed = job({ status: 'Completed', editedDraft: 'Bản dịch đã lưu.' });
+
+  const restored = selectRestoredAiJob({ activeJob: null, jobs: [completed] });
+
+  assert.equal(restored, completed, 'the completed job is restored');
 });

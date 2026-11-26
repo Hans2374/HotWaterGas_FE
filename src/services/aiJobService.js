@@ -8,7 +8,7 @@ import {
 /**
  * The asynchronous AI description-generation jobs — admin REST transport.
  *
- * The route prefix is `/api/admin/ai-generation-jobs` and it exposes six
+ * The route prefix is `/api/admin/ai-generation-jobs` and it exposes seven
  * operations:
  *
  *   | Operation   | Method | Route                       |
@@ -17,6 +17,7 @@ import {
  *   | list active | GET    | `/api/admin/ai-generation-jobs/active` |
  *   | read one    | GET    | `/api/admin/ai-generation-jobs/{id}`    |
  *   | save draft  | PUT    | `/api/admin/ai-generation-jobs/{id}/draft` |
+ *   | discard draft | DELETE | `/api/admin/ai-generation-jobs/{id}/draft` |
  *   | cancel      | POST   | `/api/admin/ai-generation-jobs/{id}/cancel` |
  *   | retry       | POST   | `/api/admin/ai-generation-jobs/{id}/retry`  |
  *
@@ -195,6 +196,33 @@ export const cancelAiGenerationJob = async (jobId) => {
     return response.data;
   } catch (error) {
     throwApiError(error, 'Failed to request the cancellation.');
+  }
+};
+
+/**
+ * Permanently discard the persisted draft of a job.
+ *
+ * The backend clears the job's generated result **and** its
+ * Admin-edited draft, so the translation is gone from the server and
+ * does not come back when the page is refreshed or reopened. The job
+ * record itself is preserved: its status, its timestamps, its owner and
+ * its replacement link all survive.
+ *
+ * The backend answers `404` when the job does not exist **or** does not
+ * belong to this Admin — the two are deliberately indistinguishable —
+ * and `409` when the job is not eligible for a draft discard.
+ *
+ * @param {string} jobId
+ * @returns {Promise<object>} The job after the discard, camel-cased.
+ * @throws {{ status: number, message: string }}
+ */
+export const discardAiGenerationJobDraft = async (jobId) => {
+  try {
+    const response = await axiosClient.delete(`${AI_JOB_ENDPOINT}/${jobId}/draft`);
+
+    return response.data;
+  } catch (error) {
+    throwApiError(error, 'Failed to discard the AI description draft.');
   }
 };
 

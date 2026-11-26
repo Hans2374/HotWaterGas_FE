@@ -129,7 +129,10 @@ test('the selected App ID helper is unchanged', () => {
 test('the Steam search section is still rendered by the form', () => {
   const source = readSource('src', 'components', 'admin', 'ProductForm.jsx');
 
-  assert.ok(source.includes('SteamGameSearchSection'), 'the search section is rendered');
+  // The Steam panel now lives inside the merged
+  // "Steam Game Search & AI Description" card, so the form renders the
+  // merged card rather than the panel on its own.
+  assert.ok(source.includes('SteamAiDescriptionSection'), 'the merged card is rendered');
   assert.ok(source.includes('handleSearchSteam'), 'the search handler is wired');
   assert.ok(source.includes('handleSelectSteamCandidate'), 'the selection handler is wired');
 });
@@ -310,11 +313,30 @@ test('renaming the product discards the draft only in the name branch', () => {
 });
 
 test('renaming the product also clears the Steam selection', () => {
-  const body = readHandleChangeBody();
+  const source = readSource('src', 'components', 'admin', 'ProductForm.jsx');
+
+  // The Steam search query is a **separate field** now, so a rename of
+  // the product no longer clears the Steam candidates. The Steam
+  // lifecycle belongs to the query: it is cleared when the *query*
+  // changes, and that is where the rule now lives.
+  const handleChange = source.slice(
+    source.indexOf('const handleChange = (event) => {'),
+    source.indexOf('const handleCategoryChange')
+  );
 
   assert.ok(
-    /setSteamSearch\(clearSteamSearchForNewName\)/.test(body),
-    'the Steam selection is cleared when the name changes'
+    !/setSteamSearch\(clearSteamSearchForNewName\)/.test(handleChange),
+    'renaming the product no longer clears the Steam candidates'
+  );
+
+  const queryHandler = source.slice(
+    source.indexOf('const handleSteamSearchQueryChange = (value) => {'),
+    source.indexOf('const handleCategoryChange')
+  );
+
+  assert.ok(
+    /setSteamSearch\(clearSteamSearchForNewName\)/.test(queryHandler),
+    'changing the Steam search query clears the candidates and the selection'
   );
 });
 

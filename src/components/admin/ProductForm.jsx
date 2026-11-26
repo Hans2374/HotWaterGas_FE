@@ -11,12 +11,18 @@ import {
   mergeAiDescriptionRequirements
 } from '../../utils/aiDescriptionMapping';
 import {
+  cancelAiDescriptionDiscardConfirmation,
   cancelAiDescriptionReplaceConfirmation,
+  cancelAiDescriptionRetryConfirmation,
+  confirmAiDescriptionDiscard,
   confirmAiDescriptionReplace,
+  confirmAiDescriptionRetry,
   createAiDescriptionState,
   discardAiDescription,
   editAiDescriptionText,
+  requestAiDescriptionDiscardConfirmation,
   requestAiDescriptionReplaceConfirmation,
+  requestAiDescriptionRetryConfirmation,
   selectAiDescriptionPlatform
 } from '../../utils/aiDescriptionState';
 import {
@@ -24,6 +30,7 @@ import {
   validateAiJobRequest
 } from '../../utils/aiJobRequest';
 import {
+  canEditAiJobDraft,
   canSubmitAiJob,
   aiJobElapsedMs,
   isTerminalAiJobStatus
@@ -44,8 +51,7 @@ import {
   startSteamSearch,
   succeedSteamSearch
 } from '../../utils/steamSearchState';
-import { AiDescriptionDraftSection } from './AiDescriptionDraftSection';
-import { SteamGameSearchSection } from './SteamGameSearchSection';
+import { SteamAiDescriptionSection } from './SteamAiDescriptionSection';
 import './ProductForm.css';
 
 const createInitialErrors = () => ({
@@ -347,11 +353,14 @@ export const ProductForm = ({
     draftSaveExhausted,
     isSubmitting: isJobSubmitting,
     isCancelling: isJobCancelling,
+    isDiscardingDraft: isJobDiscardingDraft,
+    discardError: jobDiscardError,
     submitJob,
     cancelJob,
     retryJob,
     editDraft,
     discardDraft,
+    discardDraftPermanently,
     invalidateApplicability
   } = jobContext;
 
@@ -377,6 +386,23 @@ export const ProductForm = ({
     ? jobEditedDraft.trim() !== extractAiDescriptionText(jobTranslation).trim()
     : Boolean(aiDescription.translation)
       && aiDescription.text.trim() !== extractAiDescriptionText(aiDescription.translation).trim();
+
+  /**
+   * Whether the draft editor may accept input.
+   *
+   * The backend refuses a draft save for a job that is not `Completed`,
+   * so a `Failed` or `Cancelled` job's draft can never be persisted.
+   * The editor is therefore read-only in those states: silently
+   * accepting text that could never be saved would be the worst
+   * possible outcome.
+   *
+   * A `Completed` job keeps the normal editing and the debounced
+   * auto-save.
+   */
+  const isDraftEditable = canEditAiJobDraft({
+    jobId: jobContext.jobId,
+    status: jobStatus
+  });
 
   /**
    * Whether a new job may be submitted.
@@ -411,6 +437,55 @@ export const ProductForm = ({
   // Monotonic request id. A response whose id is not the latest one is
   // discarded, so a slow search can never overwrite newer results.
   const steamSearchRequestIdRef = useRef(0);
+
+  // ── The Steam search query ────────────────────────────────────────────
+  //
+  // The query is held **apart from `formData`**, and it is deliberately
+  // *not* the product's name.
+  //
+  // The page carries two product-name inputs:
+  //
+  //   * `Product Name (Search)` — this value. It is only the term typed
+  //     into the Steam search, and it never reaches the product payload.
+  //   * `Product Name (Basic Information)` — `formData.name`. It is the
+  //     product's actual name.
+  //
+  // The two are **not** synchronised. The query is a request term for
+  // Steam, while the product name is a fact about the product: Steam
+  // titles and storefront names routinely differ, and copying one into
+  // the other would silently rename the product. So typing in one never
+  // writes into the other.
+  const [steamSearchQuery, setSteamSearchQuery] = useState('');
+
+  /**
+   * The product-name context sent with an AI generation job.
+   *
+   * The AI job's product name is **not** the product's own name: the
+   * backend uses it as the *identity context* for the Steam title it
+   * fetched, and the worker compares it against that title. The Steam
+   * search query is therefore the right context, because it is the term
+   * that produced the selected candidate.
+   *
+   * The candidate's own title is preferred when it is available, because
+   * it is exactly the title the backend will compare against; the query
+   * is the fallback for the case where the candidate does not carry a
+   * usable name.
+   *
+   * The Basic Information product name (`formData.name`) is deliberately
+   * **not** used here: it is the name of the HotWaterGas product, not a
+   * Steam title, and it must never gate the Steam search or the AI
+   * generation.
+   */
+  const aiProductNameContext = useMemo(() => {
+    const candidateName = typeof steamSearch.selected?.name === 'string'
+      ? steamSearch.selected.name.trim()
+      : '';
+
+    if (candidateName) return candidateName;
+
+    return typeof steamSearchQuery === 'string' ? steamSearchQuery.trim() : '';
+  }, [steamSearch.selected, steamSearchQuery]);
+
   const categoryMenuRef = useRef(null);
   const tagsMenuRef = useRef(null);
   const publisherMenuRef = useRef(null);
@@ -506,6 +581,12 @@ export const ProductForm = ({
     // repopulate the candidates for the wrong product.
     steamSearchRequestIdRef.current += 1;
     setSteamSearch(resetSteamSearch);
+
+    // The search query belongs to the Steam panel, so it is reset with
+    // it. It is **not** seeded from the product name: the query and the
+    // product name are independent, and the Edit page must not silently
+    // start a search for a name the administrator never typed.
+    setSteamSearchQuery('');
   }, [initialData]);
   useEffect(() => {
     const loadLookups = async () => {
@@ -552,14 +633,18 @@ export const ProductForm = ({
   }, []);
 
   /**
-   * Search the Steam Store for candidates matching the product name.
+   * Search the Steam Store for candidates matching the search query.
    *
    * The request is guarded by a monotonic id, so a slow response for an
    * older query can never replace newer results.
+   *
+   * The query is the **search query**, not the product name. The two are
+   * separate fields now, and the Steam search is driven by the query the
+   * administrator typed into the Steam section.
    */
   const handleSearchSteam = async () => {
     if (!canSearchSteam({
-      productName: formData.name,
+      productName: steamSearchQuery,
       isSearching: steamSearch.isSearching
     })) {
       return;
@@ -571,9 +656,9 @@ export const ProductForm = ({
     setSteamSearch(startSteamSearch);
 
     try {
-      const result = await searchSteamGames(formData.name);
+      const result = await searchSteamGames(steamSearchQuery);
 
-      // A newer search has started in the meantime, or the product name
+      // A newer search has started in the meantime, or the query
       // changed: discard this response rather than letting a stale one
       // overwrite fresher state.
       if (isStaleSteamResponse(requestId, steamSearchRequestIdRef.current)) return;
@@ -585,12 +670,54 @@ export const ProductForm = ({
       // A failed search does NOT clear an existing selection: the admin
       // may have selected a candidate already, and losing it because a
       // later search failed would be surprising. Only an explicit clear
-      // or a product-name change removes the selection.
+      // or a search-query change removes the selection.
       setSteamSearch((prev) => failSteamSearch(
         prev,
         apiError?.message || 'Failed to search Steam. Please try again.'
       ));
     }
+  };
+
+  /**
+   * The search query changed.
+   *
+   * The candidates on screen describe a different game, so the selection
+   * and the results are cleared and the administrator must search again.
+   * Otherwise a stale App ID could be sent to the translation endpoint
+   * for a product it does not belong to.
+   *
+   * The **product name** is deliberately *not* touched: the two fields
+   * are independent, and changing the search term never renames the
+   * product.
+   */
+  const handleSteamSearchQueryChange = (value) => {
+    setSteamSearchQuery(value);
+
+    // The query changed, so the old candidates describe a different
+    // game: clear the selection and the results, and invalidate any
+    // pending search so its late response is discarded.
+    steamSearchRequestIdRef.current += 1;
+    setSteamSearch(clearSteamSearchForNewName);
+
+    // A pending translation was made for the old query and the old
+    // Steam selection, so it can no longer describe this product.
+    aiDescriptionRequestIdRef.current += 1;
+
+    // The *settled* draft must go too, not just the pending request.
+    //
+    // A translation of the previous query describes a different game.
+    // Leaving it in place would let the administrator apply a
+    // translation of one game to a product that has been renamed to
+    // another — the exact leak the route-level product switch already
+    // prevents. So the draft is discarded here exactly as it is there.
+    aiDescriptionInFlightRef.current = false;
+    setAiDescription(discardAiDescription);
+
+    // The settled job no longer describes this product either: it was
+    // generated for the previous query and the previous Steam
+    // selection. The job's identity is preserved so it can still be
+    // cancelled or retried.
+    invalidateApplicability();
   };
 
   /**
@@ -636,36 +763,21 @@ export const ProductForm = ({
     setFormData((prev) => ({ ...prev, [name]: value }));
     setErrors((prev) => ({ ...prev, [name]: '' }));
 
-    // The product name is the Steam search query. When it changes, the
-    // candidates on screen describe a different game, so the selection
-    // and the results are cleared and the admin must search again.
-    // Otherwise a stale App ID could be sent to the translation endpoint
-    // for a product it does not belong to.
+    // The Steam search query is a **separate field** now, so a change to
+    // the product name no longer touches the Steam candidates or the
+    // selection. The Steam section owns that lifecycle, through
+    // `handleSteamSearchQueryChange`.
+    //
+    // The AI job, however, is still bound to the product: a translation
+    // generated for the previous name describes a different product, so
+    // the settled draft is discarded and the job's applicability is
+    // invalidated. The job's identity is preserved, so it can still be
+    // cancelled or retried.
     if (name === 'name') {
-      // The name changed, so the old candidates describe a different
-      // game: clear the selection and the results, and invalidate any
-      // pending search so its late response is discarded.
-      steamSearchRequestIdRef.current += 1;
-      setSteamSearch(clearSteamSearchForNewName);
-
-      // A pending translation was made for the old name and the old
-      // Steam selection, so it can no longer describe this product.
       aiDescriptionRequestIdRef.current += 1;
-
-      // The *settled* draft must go too, not just the pending request.
-      //
-      // A translation of the previous name describes a different game.
-      // Leaving it in place would let the administrator apply a
-      // translation of one game to a product that has been renamed to
-      // another — the exact leak the route-level product switch already
-      // prevents. So the draft is discarded here exactly as it is there.
       aiDescriptionInFlightRef.current = false;
       setAiDescription(discardAiDescription);
 
-      // The settled job no longer describes this product either: it was
-      // generated for the previous name and the previous Steam
-      // selection. The job's identity is preserved so it can still be
-      // cancelled or retried.
       invalidateApplicability();
     }
   };
@@ -780,8 +892,12 @@ export const ProductForm = ({
 
     const appId = selectedAppId(steamSearch.selected);
 
+    // The product-name context is the Steam-side identity (the selected
+    // candidate's title, or the search query that produced it) — **not**
+    // `formData.name`. The Basic Information product name is the name of
+    // the HotWaterGas product and must never gate the AI generation.
     const validation = validateAiJobRequest({
-      productName: formData.name,
+      productName: aiProductNameContext,
       steamAppId: appId,
       operationType,
       productId
@@ -796,7 +912,7 @@ export const ProductForm = ({
 
     try {
       await submitJob({
-        productName: formData.name,
+        productName: aiProductNameContext,
         steamAppId: appId,
         operationType,
         productId
@@ -822,20 +938,77 @@ export const ProductForm = ({
    *
    * A retry creates a **new** job, and the context tracks the new job
    * id. The old job's history stays readable on the server.
+   *
+   * The retry path is the one that *replaces* the visible translation:
+   * the replacement job carries no draft, so the current text and the
+   * administrator's edits disappear. When the draft holds edits, the
+   * confirmation is therefore requested first.
    */
   const handleRetryAiJob = async () => {
     await retryJob();
   };
 
   /**
-   * Discard the translation. The product form is left exactly as it was.
+   * The permanent discard.
+   *
+   * The translation is removed **on the server**: the generated result
+   * and the Admin's edited draft are both cleared, so the translation
+   * does not come back when the page is refreshed or reopened. The job
+   * record itself is preserved — its status, its timestamps, its owner
+   * and its replacement link all survive.
+   *
+   * The local state is cleared **only** after the server confirms the
+   * discard. When the request fails the draft stays on screen and the
+   * error is reported: a rejected discard must never look like a
+   * successful one.
+   *
+   * The product form is left exactly as it was.
    */
-  const handleDismissAiDescription = () => {
+  const handleDismissAiDescription = async () => {
     // Invalidate any in-flight request so its response is discarded.
     aiDescriptionRequestIdRef.current += 1;
     aiDescriptionInFlightRef.current = false;
+
     setAiDescription(discardAiDescription);
-    discardDraft();
+
+    const result = await discardDraftPermanently();
+
+    if (!result.ok) {
+      // The server refused the discard. The draft is still there, and
+      // it is still on the server.
+      toast.error(
+        result.error?.message
+          || 'The translation could not be discarded. It is still saved.'
+      );
+      return;
+    }
+
+    toast.success('The translation was discarded and removed from the server.');
+  };
+
+  /**
+   * Ask for confirmation before the translation is permanently
+   * discarded.
+   */
+  const handleRequestAiDescriptionDiscard = () => {
+    setAiDescription(requestAiDescriptionDiscardConfirmation);
+  };
+
+  /**
+   * Keep the translation. The confirmation is dismissed and nothing is
+   * deleted.
+   */
+  const handleCancelAiDescriptionDiscard = () => {
+    setAiDescription(cancelAiDescriptionDiscardConfirmation);
+  };
+
+  /**
+   * Confirm the permanent discard. The request is sent, and the draft
+   * is removed from the server.
+   */
+  const handleConfirmAiDescriptionDiscard = async () => {
+    setAiDescription(confirmAiDescriptionDiscard);
+    await handleDismissAiDescription();
   };
 
   /**
@@ -880,6 +1053,34 @@ export const ProductForm = ({
   const handleconfirmAiDescriptionReplace = () => {
     setAiDescription(confirmAiDescriptionReplace);
     handleGenerateAiDescription();
+  };
+
+  /**
+   * Ask for confirmation before a retry replaces an edited draft.
+   *
+   * A retry replaces the visible translation just as surely as a
+   * regeneration does — the replacement job carries no draft — so the
+   * administrator's edits would be lost silently without this.
+   */
+  const handleRequestAiDescriptionRetry = () => {
+    setAiDescription(requestAiDescriptionRetryConfirmation);
+  };
+
+  /**
+   * Keep the edited translation and abandon the retry. The draft and
+   * the job are both untouched: no replacement job is created.
+   */
+  const handleCancelAiDescriptionRetry = () => {
+    setAiDescription(cancelAiDescriptionRetryConfirmation);
+  };
+
+  /**
+   * Confirm the retry. The existing retry flow proceeds unchanged: a
+   * replacement job is created and the context tracks it.
+   */
+  const handleConfirmAiDescriptionRetry = async () => {
+    setAiDescription(confirmAiDescriptionRetry);
+    await handleRetryAiJob();
   };
 
   /**
@@ -1156,12 +1357,83 @@ export const ProductForm = ({
   return (
     <form className="product-form" onSubmit={handleSubmit}>
 
-      {/* Basic Information */}
+      {/* ── 1. Steam Game Search & AI Description ─────────────────────── */}
+      {/*
+        The Steam search and the AI translation live in one card, and the
+        card owns the Steam *query* field. The product's own name lives
+        in Basic Information, below — the two are independent.
+      */}
+      <SteamAiDescriptionSection
+        searchQuery={steamSearchQuery}
+        onSearchQueryChange={handleSteamSearchQueryChange}
+        canSearch={canSearchSteam({
+          productName: steamSearchQuery,
+          isSearching: steamSearch.isSearching
+        })}
+        isSearching={steamSearch.isSearching}
+        candidates={steamSearch.candidates}
+        selectedCandidate={steamSearch.selected}
+        steamErrorMessage={steamSearch.error}
+        steamEmptyMessage={steamSearch.emptyMessage}
+        hasSearched={steamSearch.hasSearched}
+        onSearch={handleSearchSteam}
+        onSelectCandidate={handleSelectSteamCandidate}
+        onClearSelection={handleClearSteamSelection}
+        isDisabled={isSubmitting}
+        aiPanelProps={{
+          isGenerating: isJobSubmitting,
+          error: jobError,
+          translation: panelTranslation,
+          draftText: panelDraftText,
+          onDraftTextChange: handleeditAiDescriptionText,
+          onGenerate: handleGenerateAiDescription,
+          onRegenerate: handleGenerateAiDescription,
+          onApply: handleApplyAiDescription,
+          onDismiss: handleDismissAiDescription,
+          canApply: Boolean(panelTranslation) && panelDraftText.trim().length > 0,
+          hasSteamSelection: Boolean(steamSearch.selected),
+          hasEditedDraft: hasEditedDraft,
+          isConfirmingReplace: aiDescription.isConfirmingReplace,
+          isConfirmingRetry: aiDescription.isConfirmingRetry,
+          isConfirmingDiscard: aiDescription.isConfirmingDiscard,
+          selectedPlatform: aiDescription.chosenPlatform,
+          onPlatformSelect: handleselectAiDescriptionPlatform,
+          onRequestReplace: handleRequestAiDescriptionReplace,
+          onConfirmReplace: handleconfirmAiDescriptionReplace,
+          onCancelReplace: handleCancelAiDescriptionReplace,
+          onRequestRetry: handleRequestAiDescriptionRetry,
+          onConfirmRetry: handleConfirmAiDescriptionRetry,
+          onCancelRetry: handleCancelAiDescriptionRetry,
+          onRequestDiscard: handleRequestAiDescriptionDiscard,
+          onConfirmDiscard: handleConfirmAiDescriptionDiscard,
+          onCancelDiscard: handleCancelAiDescriptionDiscard,
+          isDraftEditable: isDraftEditable,
+          isDiscarding: isJobDiscardingDraft,
+          discardError: jobDiscardError,
+          jobStatus: jobStatus,
+          jobStage: jobStage,
+          jobProgressMessage: jobProgressMessage,
+          jobAttemptCount: jobAttemptCount,
+          jobNextAttemptAt: jobNextAttemptAt,
+          jobCancelRequested: jobCancelRequested,
+          jobErrorCode: jobErrorCode,
+          jobErrorMessage: jobErrorMessage,
+          jobElapsedMs: aiJobElapsedMs(jobContext),
+          draftSaveState: draftSaveState,
+          draftSaveExhausted: draftSaveExhausted,
+          onCancelJob: handleCancelAiJob,
+          onRetryJob: handleRetryAiJob,
+          canRetry: canRetry,
+          isCancelling: isJobCancelling
+        }}
+      />
+
+      {/* ── 2. Basic Information ─────────────────────────────────────── */}
       <section className="form-card">
         <h3 className="form-card-title">Basic Information</h3>
         <div className="form-grid">
           <div className="form-field form-field-full">
-            <label className="input-label" htmlFor="field-name">Product Name</label>
+            <label className="input-label" htmlFor="field-name">Product Name (Basic Information)</label>
             <input
               id="field-name"
               className={`form-input ${errors.name ? 'error' : ''}`}
@@ -1173,6 +1445,10 @@ export const ProductForm = ({
               disabled={isSubmitting}
             />
             {errors.name && <span className="input-error-message">{errors.name}</span>}
+            <span className="input-hint">
+              This is the product&apos;s own name. It is not the Steam search query, and it does
+              not trigger a Steam search.
+            </span>
           </div>
 
           <div className="form-field form-field-full">
@@ -1192,64 +1468,7 @@ export const ProductForm = ({
         </div>
       </section>
 
-      {/* Steam Game Search */}
-      <SteamGameSearchSection
-        productName={formData.name}
-        canSearch={canSearchSteam({
-          productName: formData.name,
-          isSearching: steamSearch.isSearching
-        })}
-        isSearching={steamSearch.isSearching}
-        candidates={steamSearch.candidates}
-        selectedCandidate={steamSearch.selected}
-        errorMessage={steamSearch.error}
-        emptyMessage={steamSearch.emptyMessage}
-        hasSearched={steamSearch.hasSearched}
-        onSearch={handleSearchSteam}
-        onSelect={handleSelectSteamCandidate}
-        onClearSelection={handleClearSteamSelection}
-        isDisabled={isSubmitting}
-      />
-
-      {/* AI Description Translation */}
-      <AiDescriptionDraftSection
-        isGenerating={isJobSubmitting}
-        error={jobError}
-        translation={panelTranslation}
-        draftText={panelDraftText}
-        onDraftTextChange={handleeditAiDescriptionText}
-        onGenerate={handleGenerateAiDescription}
-        onRegenerate={handleGenerateAiDescription}
-        onApply={handleApplyAiDescription}
-        onDismiss={handleDismissAiDescription}
-        canApply={Boolean(panelTranslation) && panelDraftText.trim().length > 0}
-        hasSteamSelection={Boolean(steamSearch.selected)}
-        hasEditedDraft={hasEditedDraft}
-        isConfirmingReplace={aiDescription.isConfirmingReplace}
-        selectedPlatform={aiDescription.chosenPlatform}
-        onPlatformSelect={handleselectAiDescriptionPlatform}
-        onRequestReplace={handleRequestAiDescriptionReplace}
-        onConfirmReplace={handleconfirmAiDescriptionReplace}
-        onCancelReplace={handleCancelAiDescriptionReplace}
-        isDisabled={isSubmitting}
-        jobStatus={jobStatus}
-        jobStage={jobStage}
-        jobProgressMessage={jobProgressMessage}
-        jobAttemptCount={jobAttemptCount}
-        jobNextAttemptAt={jobNextAttemptAt}
-        jobCancelRequested={jobCancelRequested}
-        jobErrorCode={jobErrorCode}
-        jobErrorMessage={jobErrorMessage}
-        jobElapsedMs={aiJobElapsedMs(jobContext)}
-        draftSaveState={draftSaveState}
-        draftSaveExhausted={draftSaveExhausted}
-        onCancelJob={handleCancelAiJob}
-        onRetryJob={handleRetryAiJob}
-        canRetry={canRetry}
-        isCancelling={isJobCancelling}
-      />
-
-      {/* Pricing */}
+      {/* ── 3. Pricing ───────────────────────────────────────────────── */}
       <section className="form-card">
         <h3 className="form-card-title">Pricing</h3>
         <div className="form-grid">
@@ -1320,7 +1539,7 @@ export const ProductForm = ({
         )}
       </section>
 
-      {/* ── IMAGES ─────────────────────────────────── */}
+      {/* ── 4. Images ─────────────────────────────────────────────────── */}
       <section className="form-card">
         <h3 className="form-card-title">Images</h3>
 

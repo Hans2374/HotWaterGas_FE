@@ -207,6 +207,15 @@
   margin-top: 2px;
 }
 
+/* The destructive variant of the confirmation, used by the permanent
+   discard. It matches the destructive button treatment, so the
+   confirmed action and its button look the same. */
+.ai-description-confirm-danger {
+  border-color: rgba(220, 38, 38, 0.45);
+  background: rgba(220, 38, 38, 0.08);
+  color: #FCA5A5;
+}
+
 /* ============================================
    Shared AI description draft panel styles
    ============================================ */
@@ -239,6 +248,38 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+}
+
+/* The read-only note shown when the draft editor cannot accept input. */
+.ai-draft-readonly-note {
+  color: #FCD34D;
+}
+
+/* The hint that explains the difference between the two "again"
+   controls. It is deliberately plain text next to the buttons, so the
+   administrator never has to guess which control does what. */
+.ai-draft-action-hint {
+  align-items: flex-start;
+  color: var(--cat-text-secondary, #C9D1D9);
+}
+
+.ai-draft-action-hint strong {
+  color: var(--cat-text-primary, #F3F4F6);
+  font-weight: 600;
+}
+
+/* The destructive Discard control uses the shared destructive button
+   treatment, so it can never be confused with the neutral Cancel
+   control. */
+.ai-description-draft-card .btn-danger {
+  background-color: #dc2626;
+  color: #ffffff;
+  border-color: #dc2626;
+}
+
+.ai-description-draft-card .btn-danger:hover:not(:disabled) {
+  background-color: #b91c1c;
+  border-color: #b91c1c;
 }
 
 .ai-draft-apply-row {

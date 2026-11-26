@@ -1,0 +1,130 @@
+/* ============================================
+   Merged "Steam Game Search & AI Description" Card
+   Dark theme — matches the Product Form's
+   visual language.
+   ============================================ */
+
+/* ── The card ───────────────────────────────────── */
+
+.steam-ai-card {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+/* ── Header ──────────────────────────────────────── */
+
+.steam-ai-header {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.steam-ai-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0;
+}
+
+.steam-ai-hint {
+  margin: 0;
+  color: var(--cat-text-muted, #8B949E);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+/* ── The search query field ──────────────────────── */
+
+.steam-ai-query-field {
+  gap: 6px;
+}
+
+/* The wrapper is the positioning context for the embedded button, so the
+   button can sit *inside* the field's own box. */
+.steam-search-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+}
+
+/* The input reserves room for the button on its right, so the text can
+   never run underneath the icon. */
+.steam-search-input {
+  padding-right: 40px;
+}
+
+.steam-search-input-wrap.is-disabled .steam-search-input {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+/* ── The embedded search button ──────────────────── */
+
+.steam-search-input-btn {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--cat-text-muted, #8B949E);
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.steam-search-input-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--cat-text-primary, #E6EDF3);
+}
+
+.steam-search-input-btn:focus-visible {
+  outline: 2px solid var(--cat-accent, #58A6FF);
+  outline-offset: 1px;
+}
+
+.steam-search-input-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* ── The embedded panels ─────────────────────────── */
+
+/* Each panel keeps its own spacing, but it no longer draws a second
+   card border inside the merged card. */
+.steam-search-embedded,
+.ai-draft-embedded {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.steam-search-embedded {
+  padding-top: 4px;
+  border-top: 1px solid var(--cat-border-surface, rgba(255, 255, 255, 0.13));
+}
+
+.ai-draft-embedded {
+  padding-top: 12px;
+  border-top: 1px solid var(--cat-border-surface, rgba(255, 255, 255, 0.13));
+}
+
+/* ── Responsive ──────────────────────────────────── */
+
+@media (max-width: 720px) {
+  .steam-ai-card {
+    gap: 14px;
+  }
+
+  .steam-search-input {
+    padding-right: 38px;
+  }
+}

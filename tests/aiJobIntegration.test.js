@@ -14,6 +14,9 @@ import {
   AI_JOB_STATUSES,
   applyJobNotification,
   createAiJobState,
+  hasActiveAiJob,
+  isTerminalAiJob,
+  selectReconciledAiJob,
   selectRestoredAiJob,
   succeedAiJobFetch,
   succeedAiJobSubmission
@@ -183,6 +186,29 @@ class FakeRestBackend {
 
     return job;
   }
+
+  /**
+   * The permanent draft discard.
+   *
+   * It clears **both** the generated result and the edited draft, and it
+   * leaves the row's identity, its owner, its status and its timestamps
+   * untouched — exactly as the backend's statement does.
+   */
+  delete(url) {
+    this.record('DELETE', url, null);
+
+    const id = url.split('/').slice(-2)[0];
+    const job = this.jobs.get(id);
+
+    if (!job) return null;
+
+    job.result = null;
+    job.translation = null;
+    job.editedDraft = null;
+    this.drafts.delete(id);
+
+    return job;
+  }
 }
 
 /**
@@ -269,9 +295,9 @@ test('the SignalR client logs nothing that could carry a token', () => {
     'the SignalR client writes nothing to the console');
 });
 
-/* ── The service's six operations ──────────────────────────────────────── */
+/* ── The service's seven operations ────────────────────────────────────── */
 
-test('the service exposes all six backend operations', () => {
+test('the service exposes all seven backend operations', () => {
   const source = readSource('src', 'services', 'aiJobService.js');
 
   for (const operation of [
@@ -279,6 +305,7 @@ test('the service exposes all six backend operations', () => {
     'getActiveAiGenerationJobs',
     'getAiGenerationJob',
     'updateAiGenerationJobDraft',
+    'discardAiGenerationJobDraft',
     'cancelAiGenerationJob',
     'retryAiGenerationJob'
   ]) {
@@ -286,7 +313,7 @@ test('the service exposes all six backend operations', () => {
   }
 });
 
-test('the service calls the six approved routes and no others', () => {
+test('the service calls the seven approved routes and no others', () => {
   const source = readSource('src', 'services', 'aiJobService.js');
 
   assert.ok(/axiosClient\.post\(\s*AI_JOB_ENDPOINT/.test(source), 'the create route is used');
@@ -427,6 +454,162 @@ test('the restored draft lands in the working copy', () => {
 
   assert.equal(state.editedDraft, 'Bản dịch đã lưu.', 'the persisted draft is the working copy');
   assert.equal(state.editedDraftDirty, false, 'the restored draft is not an unsaved edit');
+});
+
+/* ── The live-session reconciliation of a terminal job ─────────────────── */
+
+/**
+ * The id of the job the client is watching.
+ */
+const TRACKED_ID = '11111111-1111-1111-1111-111111111111';
+
+test('a live reconciliation installs the failure of the watched job', () => {
+  // The backend removes a terminal job from `activeJob`, so the failure
+  // survives only in the recent-jobs list. The client is watching the
+  // job, so the failure must be installed — otherwise the UI shows a
+  // stale `Processing` state forever.
+  const backend = new FakeRestBackend();
+  backend.activeJob = null;
+  backend.jobs.set(TRACKED_ID, {
+    id: TRACKED_ID,
+    status: AI_JOB_STATUSES.Failed,
+    errorCode: 'UpstreamUnavailable',
+    errorMessage: 'The AI service could not be reached.',
+    attemptCount: 1,
+    startedAt: '2024-01-16T10:00:00Z',
+    completedAt: '2024-01-16T10:09:30Z',
+    editedDraft: null,
+    translation: null
+  });
+
+  const reconciled = selectReconciledAiJob(backend.get(`${AI_JOB_ENDPOINT}/active`), TRACKED_ID);
+
+  assert.ok(reconciled, 'the failed job is reconciled');
+  assert.equal(reconciled.status, AI_JOB_STATUSES.Failed, 'the failure is recognised');
+});
+
+test('a live reconciliation moves the watched job to the failed state', () => {
+  // The whole path: the client is watching a running job, the poll
+  // returns the failed job, and the state becomes terminal.
+  const backend = new FakeRestBackend();
+  let state = succeedAiJobFetch(createAiJobState(), {
+    id: TRACKED_ID,
+    status: AI_JOB_STATUSES.Processing,
+    startedAt: '2024-01-16T10:00:00Z'
+  });
+
+  backend.activeJob = null;
+  backend.jobs.set(TRACKED_ID, {
+    id: TRACKED_ID,
+    status: AI_JOB_STATUSES.Failed,
+    errorCode: 'UpstreamUnavailable',
+    errorMessage: 'The AI service could not be reached.',
+    startedAt: '2024-01-16T10:00:00Z',
+    completedAt: '2024-01-16T10:09:30Z'
+  });
+
+  const reconciled = selectReconciledAiJob(backend.get(`${AI_JOB_ENDPOINT}/active`), state.jobId);
+  state = succeedAiJobFetch(state, reconciled);
+
+  assert.equal(state.status, AI_JOB_STATUSES.Failed, 'the state is no longer stale');
+  assert.equal(state.errorCode, 'UpstreamUnavailable', 'the error code is shown');
+});
+
+test('a live reconciliation moves the watched job to the cancelled state', () => {
+  const backend = new FakeRestBackend();
+  let state = succeedAiJobFetch(createAiJobState(), {
+    id: TRACKED_ID,
+    status: AI_JOB_STATUSES.Processing,
+    startedAt: '2024-01-16T10:00:00Z'
+  });
+
+  backend.activeJob = null;
+  backend.jobs.set(TRACKED_ID, {
+    id: TRACKED_ID,
+    status: AI_JOB_STATUSES.Cancelled,
+    startedAt: '2024-01-16T10:00:00Z',
+    completedAt: '2024-01-16T10:02:00Z'
+  });
+
+  const reconciled = selectReconciledAiJob(backend.get(`${AI_JOB_ENDPOINT}/active`), state.jobId);
+  state = succeedAiJobFetch(state, reconciled);
+
+  assert.equal(state.status, AI_JOB_STATUSES.Cancelled, 'the cancellation is recognised');
+});
+
+test('a live reconciliation never applies an unrelated historical job', () => {
+  // The recent-jobs list holds up to ten historical jobs, newest first.
+  // A different job's failure must not be mistaken for the watched
+  // job's outcome.
+  const backend = new FakeRestBackend();
+  backend.activeJob = null;
+  backend.jobs.set('99999999-9999-9999-9999-999999999999', {
+    id: '99999999-9999-9999-9999-999999999999',
+    status: AI_JOB_STATUSES.Failed,
+    errorCode: 'SomeEarlierFailure'
+  });
+
+  const reconciled = selectReconciledAiJob(
+    backend.get(`${AI_JOB_ENDPOINT}/active`),
+    TRACKED_ID
+  );
+
+  assert.equal(reconciled, null, 'the historical job is not applied');
+});
+
+test('the polling stops once the watched job becomes terminal', () => {
+  // The poll's condition is the job's status, so a terminal state stops
+  // the loop. This is asserted against the real transition, not against
+  // a source pattern.
+  let state = succeedAiJobFetch(createAiJobState(), {
+    id: TRACKED_ID,
+    status: AI_JOB_STATUSES.Processing
+  });
+
+  const polls = (candidate) => candidate.status === AI_JOB_STATUSES.Queued
+    || candidate.status === AI_JOB_STATUSES.Processing;
+
+  assert.equal(polls(state), true, 'the poll runs while the job is processing');
+
+  const reconciled = selectReconciledAiJob(
+    { activeJob: null, jobs: [{ id: TRACKED_ID, status: AI_JOB_STATUSES.Failed }] },
+    state.jobId
+  );
+  state = succeedAiJobFetch(state, reconciled);
+
+  assert.equal(polls(state), false, 'the poll stops once the job is terminal');
+  assert.equal(hasActiveAiJob(state), false, 'the job is no longer active');
+  assert.equal(isTerminalAiJob(state), true, 'the job is terminal');
+});
+
+test('the page-load restoration still discards a failed or a cancelled job', () => {
+  // The restore semantics are unchanged: a dead job carries no draft, so
+  // a freshly loaded page must show a clean form.
+  const backend = new FakeRestBackend();
+  backend.activeJob = null;
+  backend.jobs.set('11111111-1111-1111-1111-111111111111', {
+    id: '11111111-1111-1111-1111-111111111111',
+    status: AI_JOB_STATUSES.Failed
+  });
+  backend.jobs.set('22222222-2222-2222-2222-222222222222', {
+    id: '22222222-2222-2222-2222-222222222222',
+    status: AI_JOB_STATUSES.Cancelled
+  });
+
+  const restored = selectRestoredAiJob(backend.get(`${AI_JOB_ENDPOINT}/active`));
+
+  assert.equal(restored, null, 'neither the failed nor the cancelled job is restored');
+});
+
+test('the provider reconciles a live session and restores a fresh page load', () => {
+  // The two paths use different selectors, and the wiring pins it.
+  const source = readSource('src', 'context', 'AiJobProvider.jsx');
+
+  assert.ok(source.includes('selectReconciledAiJob'), 'the live reconciliation is wired');
+  assert.ok(source.includes('selectRestoredAiJob'), 'the page-load restoration is wired');
+  assert.ok(source.includes('stateRef.current.jobId'),
+    'the reconciliation matches the job the client is watching');
+  assert.ok(source.includes('restoreFromRest'), 'the page load has its own restore path');
 });
 
 /* ── REST reconciliation after a notification and a reconnect ──────────── */
@@ -583,6 +766,89 @@ test('a draft save sends the complete edited text', () => {
   assert.equal(backend.calls[0].body.editedDraft, text, 'the complete text is sent');
   assert.equal(backend.drafts.get('11111111-1111-1111-1111-111111111111'), text,
     'the draft is persisted');
+});
+
+/* ── The permanent discard ─────────────────────────────────────────────── */
+
+test('a permanent discard removes the persisted translation content', () => {
+  const backend = new FakeRestBackend();
+  const job = {
+    id: '11111111-1111-1111-1111-111111111111',
+    status: AI_JOB_STATUSES.Completed,
+    createdAt: '2024-01-16T10:00:00Z',
+    completedAt: '2024-01-16T10:00:30Z',
+    editedDraft: 'Bản dịch đã sửa.',
+    translation
+  };
+  backend.jobs.set(job.id, job);
+  backend.drafts.set(job.id, job.editedDraft);
+
+  backend.delete(`${AI_JOB_ENDPOINT}/${job.id}/draft`);
+
+  assert.equal(backend.jobs.get(job.id).translation, null, 'the generated result is gone');
+  assert.equal(backend.jobs.get(job.id).editedDraft, null, 'the edited draft is gone');
+  assert.equal(backend.drafts.has(job.id), false, 'the persisted draft is gone');
+});
+
+test('a permanent discard preserves the job identity and its status', () => {
+  const backend = new FakeRestBackend();
+  const job = {
+    id: '11111111-1111-1111-1111-111111111111',
+    status: AI_JOB_STATUSES.Completed,
+    createdAt: '2024-01-16T10:00:00Z',
+    completedAt: '2024-01-16T10:00:30Z',
+    editedDraft: 'Bản dịch đã sửa.',
+    translation
+  };
+  backend.jobs.set(job.id, job);
+
+  backend.delete(`${AI_JOB_ENDPOINT}/${job.id}/draft`);
+
+  const after = backend.jobs.get(job.id);
+  assert.ok(after, 'the job still exists');
+  assert.equal(after.id, job.id, 'the job id survives');
+  assert.equal(after.status, AI_JOB_STATUSES.Completed, 'the status survives');
+  assert.equal(after.createdAt, job.createdAt, 'the creation time survives');
+  assert.equal(after.completedAt, job.completedAt, 'the completion time survives');
+});
+
+test('a discarded translation does not come back after a browser refresh', () => {
+  const backend = new FakeRestBackend();
+  const job = {
+    id: '11111111-1111-1111-1111-111111111111',
+    status: AI_JOB_STATUSES.Completed,
+    editedDraft: 'Bản dịch đã sửa.',
+    translation
+  };
+  backend.jobs.set(job.id, job);
+
+  backend.delete(`${AI_JOB_ENDPOINT}/${job.id}/draft`);
+
+  // The refresh: the provider fetches the active jobs and installs what
+  // the backend reports.
+  const restored = selectRestoredAiJob(backend.get(`${AI_JOB_ENDPOINT}/active`));
+  const state = succeedAiJobFetch(createAiJobState(), restored);
+
+  assert.equal(state.editedDraft, '', 'the discarded draft does not come back');
+  assert.equal(state.translation, null, 'the discarded translation does not come back');
+  assert.equal(state.status, AI_JOB_STATUSES.Completed, 'the job history survives');
+});
+
+test('a repeated discard is safe', () => {
+  const backend = new FakeRestBackend();
+  const job = {
+    id: '11111111-1111-1111-1111-111111111111',
+    status: AI_JOB_STATUSES.Completed,
+    editedDraft: 'Bản dịch đã sửa.',
+    translation
+  };
+  backend.jobs.set(job.id, job);
+
+  backend.delete(`${AI_JOB_ENDPOINT}/${job.id}/draft`);
+  const second = backend.delete(`${AI_JOB_ENDPOINT}/${job.id}/draft`);
+
+  assert.ok(second, 'the second discard still answers with the job');
+  assert.equal(second.status, AI_JOB_STATUSES.Completed, 'the status is unchanged');
 });
 
 /* ── The context's wiring ──────────────────────────────────────────────── */

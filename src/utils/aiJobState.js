@@ -38,6 +38,9 @@
  *   * `editedDraftDirty` — whether that local copy differs from what the
  *     server has. It is the flag that protects unsaved edits from a
  *     REST refetch.
+ *   * `discardError` — the failure of a **permanent** draft discard. It
+ *     is kept apart from the generic `error` because it means something
+ *     different: the draft is still on screen and still on the server.
  */
 
 /* ── The status vocabulary ───────────────────────────────────────────────── */
@@ -137,6 +140,8 @@ export const AI_JOB_TERMINAL_STATUSES = [
  *   isCancelling: boolean,
  *   isRestoring: boolean,
  *   isSavingDraft: boolean,
+ *   isDiscardingDraft: boolean,
+ *   discardError: { status: number, message: string }|null,
  *   draftSaveState: string,
  *   startedAt: string|null,
  *   completedAt: string|null,
@@ -166,6 +171,8 @@ export const createAiJobState = () => ({
   isCancelling: false,
   isRestoring: false,
   isSavingDraft: false,
+  isDiscardingDraft: false,
+  discardError: null,
   draftSaveState: AI_DRAFT_SAVE_STATES.Idle,
   startedAt: null,
   completedAt: null,
@@ -256,6 +263,61 @@ export const canRetryAiJob = (state) =>
  * @returns {boolean}
  */
 export const canSaveAiJobDraft = (state) =>
+  state?.status === AI_JOB_STATUSES.Completed && Boolean(state?.jobId);
+
+/**
+ * Whether the draft editor may accept input right now.
+ *
+ * The backend refuses a draft save for a job that is not `Completed`
+ * (it answers 409), so a `Failed` or `Cancelled` job's draft can never
+ * be persisted. The editor must therefore be read-only in those
+ * states: accepting input that could never be saved would be silently
+ * accepting unsavable work.
+ *
+ * A `Completed` job keeps the normal editing and the debounced
+ * auto-save. A state with no job at all — the panel rendered
+ * standalone — is editable too, because there is nothing to persist
+ * and nothing to refuse.
+ *
+ * @param {object} state
+ * @returns {boolean}
+ */
+export const canEditAiJobDraft = (state) => {
+  if (!state?.jobId) return true;
+  return state?.status === AI_JOB_STATUSES.Completed;
+};
+
+/**
+ * Whether the draft holds administrator edits.
+ *
+ * The comparison is against the *generated* text, so an edit that
+ * happens to restore the original text is not reported as an edit.
+ * An empty draft is never an edit.
+ *
+ * @param {object} state
+ * @returns {boolean}
+ */
+export const hasEditedAiJobDraft = (state) => {
+  const edited = typeof state?.editedDraft === 'string' ? state.editedDraft : '';
+  if (edited.trim().length === 0) return false;
+
+  const generated = readAiJobTranslationText(state?.translation);
+  if (generated.length === 0) return false;
+
+  return edited.trim() !== generated.trim();
+};
+
+/**
+ * Whether a permanent draft discard may be attempted.
+ *
+ * The discard clears the generated result and the edited draft, and it
+ * is refused by the backend for a job that is not `Completed` — the
+ * same eligibility rule the draft save uses.
+ *
+ * @param {object} state
+ * @returns {boolean}
+ */
+export const canDiscardAiJobDraft = (state) =>
   state?.status === AI_JOB_STATUSES.Completed && Boolean(state?.jobId);
 
 /**
@@ -600,6 +662,67 @@ export const selectRestoredAiJob = (result) => {
 };
 
 /**
+ * Choose the job to reconcile from the backend's active-jobs response
+ * **during a live session**.
+ *
+ * ── Why this is not `selectRestoredAiJob` ──────────────────────────────────
+ * The restore selector answers "what should a freshly loaded page show?".
+ * This one answers "what has become of the job I am already watching?".
+ * The two questions have different answers for a terminal job:
+ *
+ *   * a freshly loaded page must **not** put a dead `Failed` or
+ *     `Cancelled` job on screen — it carries no draft, and the Admin
+ *     expects a clean form. That is the restore rule, and it is
+ *     unchanged;
+ *   * a page that is **already watching** a running job **must** learn
+ *     that the job failed or was cancelled. The backend drops the job
+ *     from `activeJob` as soon as it becomes terminal, so the terminal
+ *     job survives only in the recent-jobs list. Discarding it there
+ *     left the UI showing a stale `Processing` state forever, with an
+ *     elapsed time that kept growing — the job had already ended, but
+ *     the client never learned.
+ *
+ * ── The matching rule ──────────────────────────────────────────────────────
+ * The terminal job is matched **by its id**, against the job the client
+ * is already tracking — never by position in the list and never by
+ * "the most recent terminal job". The recent-jobs list is ordered
+ * newest-first and holds up to ten historical jobs, so a positional or
+ * a recency-based rule could apply a *different* job's terminal status
+ * to the job on screen. Matching by id makes the reconciliation
+ * exact: only the tracked job can move the client to a terminal state.
+ *
+ * @param {{ activeJob: object|null, jobs: object[] }} result
+ * @param {string|null} currentJobId The id of the job the client is
+ *   currently tracking, or null when it tracks none.
+ * @returns {object|null} The job to reconcile, or null.
+ */
+export const selectReconciledAiJob = (result, currentJobId = null) => {
+  const activeJob = result?.activeJob ?? null;
+
+  if (activeJob) {
+    return activeJob;
+  }
+
+  // Without a tracked job there is nothing to reconcile: the response
+  // is a page-load restoration, and that keeps the restore rules.
+  if (!currentJobId) {
+    return selectRestoredAiJob(result);
+  }
+
+  const jobs = Array.isArray(result?.jobs) ? result.jobs : [];
+  const tracked = jobs.find((candidate) => (candidate?.id ?? candidate?.jobId) === currentJobId);
+
+  if (!tracked) {
+    return null;
+  }
+
+  // The tracked job is matched, so its status is authoritative — including
+  // `Failed` and `Cancelled`. A job that is still running is not
+  // installed twice: it would have been reported as the `activeJob`.
+  return tracked;
+};
+
+/**
  * A REST restoration has started.
  *
  * @param {object} state
@@ -807,6 +930,69 @@ export const discardAiJob = (state) => ({
   editedDraftDirty: false,
   draftSaveState: AI_DRAFT_SAVE_STATES.Idle,
   error: null
+});
+
+/* ── The permanent discard ───────────────────────────────────────────────── */
+
+/**
+ * A permanent draft discard was issued.
+ *
+ * The draft is **still on screen** while the request is in flight: the
+ * local state is cleared only once the server confirms that the
+ * persisted draft is gone.
+ *
+ * @param {object} state
+ * @returns {object} The next state.
+ */
+export const startAiJobDraftDiscard = (state) => ({
+  ...state,
+  isDiscardingDraft: true,
+  discardError: null
+});
+
+/**
+ * The server confirmed the permanent discard.
+ *
+ * The generated result and the edited draft are gone from the server,
+ * so the translation does not come back when the page is refreshed or
+ * reopened.
+ *
+ * The **job identity and status are preserved**: the job still exists,
+ * it is still `Completed`, it still belongs to this Admin, and its
+ * timestamps and its replacement link are untouched. Only the content
+ * was discarded.
+ *
+ * @param {object} state
+ * @param {object} job The job, as the backend returned it.
+ * @returns {object} The next state.
+ */
+export const succeedAiJobDraftDiscard = (state, job) => ({
+  ...state,
+  ...projectAiJobMetadata(job),
+  translation: null,
+  editedDraft: '',
+  editedDraftDirty: false,
+  draftSaveState: AI_DRAFT_SAVE_STATES.Idle,
+  isDiscardingDraft: false,
+  discardError: null,
+  error: null
+});
+
+/**
+ * The permanent discard failed.
+ *
+ * The draft is **retained**: the translation stays on screen and the
+ * persisted draft stays on the server. A discard that the server
+ * rejected must never look like a discard that succeeded.
+ *
+ * @param {object} state
+ * @param {{ status: number, message: string }} error
+ * @returns {object} The next state.
+ */
+export const failAiJobDraftDiscard = (state, error) => ({
+  ...state,
+  isDiscardingDraft: false,
+  discardError: error || null
 });
 
 /**

@@ -28,12 +28,15 @@ import {
   failAiJobRetry,
   failAiJobSubmission,
   invalidateAiJobApplicability,
+  selectReconciledAiJob,
   selectRestoredAiJob,
   startAiJobCancel,
+  startAiJobDraftDiscard,
   startAiJobDraftSave,
   startAiJobRestore,
   startAiJobSubmission,
   succeedAiJobCancel,
+  succeedAiJobDraftDiscard,
   succeedAiJobDraftSave,
   succeedAiJobFetch,
   succeedAiJobRetry,
@@ -48,6 +51,7 @@ import {
 import {
   cancelAiGenerationJob,
   createAiGenerationJob,
+  discardAiGenerationJobDraft,
   getActiveAiGenerationJobs,
   getAiGenerationJob,
   retryAiGenerationJob,
@@ -126,6 +130,14 @@ export const AiJobProvider = ({ children }) => {
   const saveRetryRef = useRef(null);
   // Whether a draft save is currently in flight. Only one may be.
   const isSavingDraftRef = useRef(false);
+  // The in-flight draft save's promise. The permanent discard awaits
+  // it, so a late save can never re-persist the draft *after* the
+  // discard has emptied it.
+  const savePromiseRef = useRef(null);
+  // Whether a permanent discard is in flight. While it is, no new save
+  // may be scheduled: a save that started after the delete would put
+  // the draft back on the server.
+  const isDiscardingRef = useRef(false);
   // The number of auto-save attempts already made for the current
   // pending text.
   const saveAttemptRef = useRef(0);
@@ -143,26 +155,21 @@ export const AiJobProvider = ({ children }) => {
   /* ── REST reconciliation ────────────────────────────────────────────────── */
 
   /**
-   * Fetch the job through REST and fold the result into the state.
+   * Fetch the jobs, select one, and fold it into the state.
    *
    * The fetch id guards the race: an older response is discarded.
    *
-   * @param {string|null} jobId The job to fetch, or null to fetch the
-   *   Admin's active job.
+   * @param {(result: object) => object|null} select The selector that
+   *   picks the job to install out of the active-jobs response.
+   * @returns {Promise<object|null>} The job that was installed, or null.
    */
-  const reconcileFromRest = useCallback(async (jobId = null) => {
+  const fetchAndApply = useCallback(async (select) => {
     const fetchId = fetchIdRef.current + 1;
     fetchIdRef.current = fetchId;
 
     try {
-      let job = null;
-
-      if (jobId) {
-        job = await getAiGenerationJob(jobId);
-      } else {
-        const result = await getActiveAiGenerationJobs();
-        job = selectRestoredAiJob(result);
-      }
+      const result = await getActiveAiGenerationJobs();
+      const job = select(result);
 
       // A newer fetch started while this one was in flight.
       if (fetchId !== fetchIdRef.current) return null;
@@ -181,6 +188,75 @@ export const AiJobProvider = ({ children }) => {
       return null;
     }
   }, []);
+
+  /**
+   * Fetch the job through REST and fold the result into the state.
+   *
+   * ── The restore/reconcile split ──────────────────────────────────────────
+   * The same endpoint answers two different questions, so the selector
+   * depends on what the client is doing:
+   *
+   *   * **restore** — a fresh page load tracks no job. A previous
+   *     `Failed` or `Cancelled` job is deliberately **not** installed:
+   *     it carries no draft, and the Admin expects a clean form. This
+   *     is `selectRestoredAiJob`.
+   *   * **reconcile** — the client is already watching a job. The
+   *     backend drops a job from `activeJob` the moment it becomes
+   *     terminal, so a failed or cancelled job survives only in the
+   *     recent-jobs list. The terminal job must then be recognised and
+   *     installed, or the UI would show a stale `Processing` state
+   *     forever, with an elapsed time that keeps growing. This is
+   *     `selectReconciledAiJob`, which matches the tracked job **by
+   *     id** — so an unrelated historical job in the same list can
+   *     never be applied to the job on screen.
+   *
+   * @param {string|null} jobId The job to fetch, or null to fetch the
+   *   Admin's active job.
+   */
+  const reconcileFromRest = useCallback(async (jobId = null) => {
+    if (jobId) {
+      const fetchId = fetchIdRef.current + 1;
+      fetchIdRef.current = fetchId;
+
+      try {
+        const job = await getAiGenerationJob(jobId);
+
+        // A newer fetch started while this one was in flight.
+        if (fetchId !== fetchIdRef.current) return null;
+
+        setJobState((prev) => (job ? succeedAiJobFetch(prev, job) : prev));
+
+        return job;
+      } catch (apiError) {
+        if (fetchId !== fetchIdRef.current) return null;
+
+        setJobState((prev) => failAiJobFetch(prev, {
+          status: apiError?.status ?? 0,
+          message: apiError?.message || 'Failed to load the AI description job.'
+        }));
+
+        return null;
+      }
+    }
+
+    return fetchAndApply((result) => selectReconciledAiJob(result, stateRef.current.jobId));
+  }, [fetchAndApply]);
+
+  /* ── The initial restoration ────────────────────────────────────────────── */
+
+  /**
+   * Restore the Admin's view from the server on a fresh page load.
+   *
+   * This is deliberately **not** the reconciliation path. A page load
+   * tracks no job, so a previous `Failed` or `Cancelled` job must not be
+   * installed — it carries no draft, and the Admin expects a clean
+   * form. The completed job is still restored, because it may carry the
+   * administrator's persisted draft and their edits to it.
+   */
+  const restoreFromRest = useCallback(
+    () => fetchAndApply(selectRestoredAiJob),
+    [fetchAndApply]
+  );
 
   /* ── The draft auto-save ────────────────────────────────────────────────── */
 
@@ -226,6 +302,10 @@ export const AiJobProvider = ({ children }) => {
       return;
     }
 
+    // A permanent discard is in flight. A save issued now would
+    // re-persist the draft the discard is about to erase.
+    if (isDiscardingRef.current) return;
+
     const current = stateRef.current;
 
     // The backend refuses a draft save for a job that is not
@@ -238,6 +318,7 @@ export const AiJobProvider = ({ children }) => {
     isSavingDraftRef.current = true;
     setJobState((prev) => startAiJobDraftSave(prev));
 
+    const savePromise = (async () => {
     try {
       await updateAiGenerationJobDraft(jobId, text);
 
@@ -288,6 +369,18 @@ export const AiJobProvider = ({ children }) => {
         // warning is persistent and the administrator is told to copy
         // the text before leaving.
         setDraftSaveExhausted(true);
+      }
+    }
+    })();
+
+    // The promise is published so a permanent discard can await it.
+    savePromiseRef.current = savePromise;
+
+    try {
+      await savePromise;
+    } finally {
+      if (savePromiseRef.current === savePromise) {
+        savePromiseRef.current = null;
       }
     }
   }, [scheduleDraftSave]);
@@ -421,6 +514,10 @@ export const AiJobProvider = ({ children }) => {
     setJobState((prev) => editAiJobDraft(prev, text));
     setDraftSaveExhausted(false);
 
+    // A permanent discard is in flight: the draft is about to be
+    // erased, so it must not be written back.
+    if (isDiscardingRef.current) return;
+
     // The auto-save only runs for a completed job.
     if (!canSaveAiJobDraft(stateRef.current)) return;
 
@@ -430,6 +527,13 @@ export const AiJobProvider = ({ children }) => {
 
   /**
    * Discard the draft.
+   *
+   * This is the **local** clear: it empties the panel and nothing else.
+   * The persisted draft stays on the server, and it comes back when the
+   * page is refreshed.
+   *
+   * The **permanent** discard is `discardDraftPermanently`, and the
+   * Discard control uses that one.
    */
   const discardDraft = useCallback(() => {
     clearSaveTimers();
@@ -437,6 +541,87 @@ export const AiJobProvider = ({ children }) => {
     saveTrailingRef.current = false;
     setDraftSaveExhausted(false);
     setJobState((prev) => discardAiJob(prev));
+  }, [clearSaveTimers]);
+
+  /**
+   * Permanently discard the persisted draft.
+   *
+   * The draft is removed **on the server**: the generated result and
+   * the Admin's edited draft are both cleared, so the translation does
+   * not come back when the page is refreshed or reopened.
+   *
+   * The job record itself is preserved — its status, its timestamps, its
+   * owner and its replacement link all survive — so the history stays
+   * readable.
+   *
+   * ── The ordering that makes this safe ────────────────────────────────────
+   * An in-flight auto-save is awaited first, and no new save is
+   * scheduled while the discard runs. Without that, a save that started
+   * before the delete could land *after* it and put the draft back on
+   * the server.
+   *
+   * ── The failure behaviour ────────────────────────────────────────────────
+   * The local state is cleared **only** after the server confirms the
+   * discard. When the request fails, the draft stays on screen and the
+   * error is reported: a rejected discard must never look like a
+   * successful one.
+   *
+   * @returns {Promise<{ ok: boolean, job: object|null, error: object|null }>}
+   *   `ok` is true only when the server confirmed the discard.
+   */
+  const discardDraftPermanently = useCallback(async () => {
+    const jobId = stateRef.current.jobId;
+
+    // Without a job there is nothing persisted to discard, so the
+    // local clear is the whole operation.
+    if (!jobId) {
+      clearSaveTimers();
+      saveAttemptRef.current = 0;
+      saveTrailingRef.current = false;
+      setDraftSaveExhausted(false);
+      setJobState((prev) => discardAiJob(prev));
+      return { ok: true, job: null, error: null };
+    }
+
+    // Block the auto-save for the duration of the discard, and let any
+    // save that is already in flight finish first.
+    isDiscardingRef.current = true;
+    clearSaveTimers();
+    saveAttemptRef.current = 0;
+    saveTrailingRef.current = false;
+
+    const pendingSave = savePromiseRef.current;
+    if (pendingSave) {
+      try {
+        await pendingSave;
+      } catch {
+        // The save failed; the discard still proceeds.
+      }
+    }
+
+    setJobState((prev) => startAiJobDraftDiscard(prev));
+
+    try {
+      const job = await discardAiGenerationJobDraft(jobId);
+
+      setDraftSaveExhausted(false);
+      setJobState((prev) => succeedAiJobDraftDiscard(prev, job));
+
+      return { ok: true, job, error: null };
+    } catch (apiError) {
+      // The draft is retained: it is still on screen, and it is still
+      // on the server.
+      const error = {
+        status: apiError?.status ?? 0,
+        message: apiError?.message || 'Failed to discard the edited description.'
+      };
+
+      setJobState((prev) => failAiJobDraftDiscard(prev, error));
+
+      return { ok: false, job: null, error };
+    } finally {
+      isDiscardingRef.current = false;
+    }
   }, [clearSaveTimers]);
 
   /**
@@ -478,8 +663,8 @@ export const AiJobProvider = ({ children }) => {
 
   useEffect(() => {
     setJobState((prev) => startAiJobRestore(prev));
-    reconcileFromRest(null);
-  }, [reconcileFromRest]);
+    restoreFromRest();
+  }, [restoreFromRest]);
 
   /* ── The polling fallback ───────────────────────────────────────────────── */
 
@@ -655,6 +840,7 @@ export const AiJobProvider = ({ children }) => {
     retryJob,
     editDraft,
     discardDraft,
+    discardDraftPermanently,
     invalidateApplicability,
     reconcileFromRest
   }), [
@@ -665,6 +851,7 @@ export const AiJobProvider = ({ children }) => {
     retryJob,
     editDraft,
     discardDraft,
+    discardDraftPermanently,
     invalidateApplicability,
     reconcileFromRest
   ]);

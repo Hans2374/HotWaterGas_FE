@@ -592,7 +592,10 @@ test('the manual App ID input is no longer rendered', () => {
 test('the Steam search section is rendered by the form', () => {
   const source = readSource('src', 'components', 'admin', 'ProductForm.jsx');
 
-  assert.ok(source.includes('SteamGameSearchSection'), 'the search section is rendered');
+  // The Steam panel now lives inside the merged
+  // "Steam Game Search & AI Description" card, so the form renders the
+  // merged card rather than the panel on its own.
+  assert.ok(source.includes('SteamAiDescriptionSection'), 'the merged card is rendered');
   assert.ok(source.includes('handleSearchSteam'), 'the search handler is wired');
   assert.ok(source.includes('handleSelectSteamCandidate'), 'the selection handler is wired');
 });

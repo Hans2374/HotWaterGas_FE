@@ -114,47 +114,29 @@ export const SteamGameSearchSection = ({
   onSearch,
   onSelect,
   onClearSelection,
-  isDisabled
+  isDisabled,
+  /**
+   * Whether this panel is rendered inside the merged
+   * "Steam Game Search & AI Description" card.
+   *
+   * When it is embedded, the panel drops its own card boundary and its
+   * own heading: the merged card owns the heading, and a second border
+   * inside the card would break the single-card silhouette the redesign
+   * asks for. The panel's *content* is unchanged either way.
+   */
+  embedded = false
 }) => {
   const trimmedName = typeof productName === 'string' ? productName.trim() : '';
   const hasCandidates = Array.isArray(candidates) && candidates.length > 0;
 
-  return (
-    <section className="form-card steam-search-card">
-      <div className="steam-search-header">
-        <h3 className="form-card-title steam-search-title">
-          <Search size={15} aria-hidden="true" />
-          Steam Game Search
-        </h3>
-        <span className="steam-search-hint">
-          Search Steam to select the game whose store description and metadata will be used for
-          translation. Nothing is saved with the product.
-        </span>
-      </div>
-
-      {/* ── Controls ─────────────────────────────────────────────────────── */}
-      <div className="steam-search-controls">
-        <button
-          type="button"
-          className="btn btn-secondary steam-search-button"
-          onClick={onSearch}
-          disabled={!canSearch || isDisabled}
-        >
-          {isSearching ? (
-            <Loader2 size={14} className="ai-spin" aria-hidden="true" />
-          ) : (
-            <Search size={14} aria-hidden="true" />
-          )}
-          {isSearching ? 'Searching...' : 'Search Steam'}
-        </button>
-
-        <span className="steam-search-query">
-          {trimmedName
-            ? `Searching for "${trimmedName}"`
-            : 'Enter a product name to search Steam.'}
-        </span>
-      </div>
-
+  /**
+   * The search results and the selection.
+   *
+   * This is the panel's body, and it is shared by both renderings: the
+   * embedded panel and the standalone card show exactly the same states.
+   */
+  const body = (
+    <>
       {/* ── Busy state ───────────────────────────────────────────────────── */}
       {isSearching && (
         <p className="steam-search-status" role="status" aria-live="polite">
@@ -222,6 +204,63 @@ export const SteamGameSearchSection = ({
           translation is made from the Steam store description, so select a candidate first.
         </p>
       )}
+    </>
+  );
+
+  if (embedded) {
+    return (
+      <div className="steam-search-embedded">
+        {/* ── Controls ─────────────────────────────────────────────────────── */}
+        <div className="steam-search-controls">
+          <span className="steam-search-query">
+            {trimmedName
+              ? `Searching for "${trimmedName}"`
+              : 'Enter a product name to search Steam.'}
+          </span>
+        </div>
+
+        {body}
+      </div>
+    );
+  }
+
+  return (
+    <section className="form-card steam-search-card">
+      <div className="steam-search-header">
+        <h3 className="form-card-title steam-search-title">
+          <Search size={15} aria-hidden="true" />
+          Steam Game Search
+        </h3>
+        <span className="steam-search-hint">
+          Search Steam to select the game whose store description and metadata will be used for
+          translation. Nothing is saved with the product.
+        </span>
+      </div>
+
+      {/* ── Controls ─────────────────────────────────────────────────────── */}
+      <div className="steam-search-controls">
+        <button
+          type="button"
+          className="btn btn-secondary steam-search-button"
+          onClick={onSearch}
+          disabled={!canSearch || isDisabled}
+        >
+          {isSearching ? (
+            <Loader2 size={14} className="ai-spin" aria-hidden="true" />
+          ) : (
+            <Search size={14} aria-hidden="true" />
+          )}
+          {isSearching ? 'Searching...' : 'Search Steam'}
+        </button>
+
+        <span className="steam-search-query">
+          {trimmedName
+            ? `Searching for "${trimmedName}"`
+            : 'Enter a product name to search Steam.'}
+        </span>
+      </div>
+
+      {body}
     </section>
   );
 };
