@@ -5,6 +5,21 @@
  * can be exercised offline by the test suite without a bundler, a
  * browser, a network, or a DOM — exactly like `utils/aiDescriptionState.js`.
  *
+ * ── The dependencies ───────────────────────────────────────────────────────
+ * The module imports two things, and **both of them are themselves
+ * dependency-free**:
+ *
+ *   * `utils/aiJobErrorMessages.js` — the status→message map, which
+ *     used to be duplicated here and in `utils/aiJobRequest.js`. The
+ *     copies had already diverged, so the map now lives in one place;
+ *   * `utils/aiJobRequest.js` — for the product-id normalizer, so the
+ *     product identity is compared with the very same rule the request
+ *     builder uses.
+ *
+ * Neither module reaches outside `utils/`, so this module can still be
+ * exercised offline by the test suite without a bundler, a browser, a
+ * network or a DOM — exactly like `utils/aiDescriptionState.js`.
+ *
  * ── Why the synchronous model needed a new state machine ───────────────────
  * The retired synchronous flow had exactly one interesting rule: a
  * failed translation must not destroy an existing draft. The
@@ -42,6 +57,11 @@
  *     is kept apart from the generic `error` because it means something
  *     different: the draft is still on screen and still on the server.
  */
+
+import { describeAiJobError } from './aiJobErrorMessages.js';
+import { normalizeAiJobProductId } from './aiJobRequest.js';
+
+export { describeAiJobError };
 
 /* ── The status vocabulary ───────────────────────────────────────────────── */
 
@@ -113,6 +133,37 @@ export const AI_JOB_TERMINAL_STATUSES = [
   AI_JOB_STATUSES.Cancelled
 ];
 
+/**
+ * The labels the single generation control can carry.
+ *
+ * The control is labelled by what the administrator is **doing**, not by
+ * the job's own vocabulary: "Generate" for a first translation, and
+ * "Regenerate" for a replacement of one that already exists.
+ */
+export const AI_GENERATION_BUTTON_LABELS = {
+  Generate: 'Generate Translation',
+  Regenerate: 'Regenerate Translation',
+  Translating: 'Translating...',
+  Cancelling: 'Cancelling...'
+};
+
+/**
+ * How many times the client re-fetches a job while waiting for a
+ * cancellation to be confirmed terminal.
+ *
+ * The wait is bounded so a backend that never confirms the terminal
+ * state cannot leave the client polling forever. After the bound is
+ * reached, the ordinary polling fallback takes over: the job is still
+ * tracked, and the polling loop keeps it up to date.
+ */
+export const AI_JOB_CANCEL_RECONCILE_ATTEMPTS = 60;
+
+/**
+ * The delay between two post-cancellation reconciliation attempts, in
+ * milliseconds.
+ */
+export const AI_JOB_CANCEL_RECONCILE_INTERVAL_MS = 1000;
+
 /* ── The initial state ───────────────────────────────────────────────────── */
 
 /**
@@ -129,6 +180,8 @@ export const AI_JOB_TERMINAL_STATUSES = [
  *   progressMessage: string,
  *   attemptCount: number,
  *   cancelRequested: boolean,
+ *   lastSuccessfulTranslation: object|null,
+ *   lastSuccessfulProductName: string,
  *   nextAttemptAt: string|null,
  *   error: { status: number, message: string }|null,
  *   errorCode: string|null,
@@ -160,6 +213,8 @@ export const createAiJobState = () => ({
   progressMessage: '',
   attemptCount: 0,
   cancelRequested: false,
+  lastSuccessfulTranslation: null,
+  lastSuccessfulProductName: '',
   nextAttemptAt: null,
   error: null,
   errorCode: null,
@@ -219,6 +274,217 @@ export const isTerminalAiJob = (state) =>
   isTerminalAiJobStatus(state?.status);
 
 /**
+ * Whether a cancellation is **pending** — requested, but not yet
+ * confirmed terminal.
+ *
+ * ── Why this is not the raw `cancelRequested` flag ─────────────────────────
+ * The backend's `CancelRequested` flag is **durable**: once a
+ * cancellation has been requested it stays set on the row, even after the
+ * job has reached the terminal `Cancelled` state. The flag therefore
+ * answers "has a cancellation ever been requested for this job?", and
+ * **not** "is a cancellation in flight right now?".
+ *
+ * Conflating the two is what produced two distinct bugs:
+ *
+ *   * the Generate control stayed disabled **forever** after a
+ *     cancellation had been confirmed terminal, because the flag was
+ *     still set — and the flag was never cleared;
+ *   * the button showed a "cancelling" label for a job that had already
+ *     been cancelled, because the flag was still set.
+ *
+ * A cancellation is pending only while the job is **still active** — the
+ * upstream request is still in flight and the backend has not yet
+ * confirmed a terminal state. Once the job is terminal the cancellation
+ * has been *completed*, and the two must never be confused.
+ *
+ * @param {object} state
+ * @returns {boolean}
+ */
+export const isAiJobCancellationPending = (state) => {
+  if (!state?.cancelRequested) return false;
+  // A terminal job has already resolved its cancellation. The flag is
+  // still set on the row, but nothing is pending any more.
+  if (isTerminalAiJobStatus(state?.status)) return false;
+  return true;
+};
+
+/**
+ * Whether a **successful** translation exists for this Admin.
+ *
+ * ── Why the existence of a translation is tracked separately ─────────────
+ * The button's label depends on whether a successful translation
+ * **exists**, and that must never be inferred from the *latest* job's
+ * status alone. The two are genuinely different facts:
+ *
+ *   * the **latest job** may be a failed regeneration, a cancelled
+ *     regeneration, or a brand new queued job;
+ *   * the **last successful translation** may still be perfectly good
+ *     and still on screen.
+ *
+ * Inferring one from the other produces the wrong label in four of the
+ * eight documented states:
+ *
+ *   * a failed **regeneration** leaves the previous successful
+ *     translation in place — the label must still say "Regenerate",
+ *     even though the latest job failed;
+ *   * a cancelled **regeneration** is the same case;
+ *   * a **first** generation that failed or was cancelled leaves no
+ *     successful translation at all — the label must say "Generate",
+ *     even though a job exists.
+ *
+ * The successful translation is therefore remembered separately, and it
+ * survives a failed or cancelled attempt.
+ *
+ * @param {object} state
+ * @returns {boolean}
+ */
+export const hasSuccessfulAiJobTranslation = (state) => {
+  // The remembered translation is the authoritative answer.
+  if (state?.lastSuccessfulTranslation) return true;
+
+  // A job that is currently showing a translation is showing a
+  // successful one: only a `Completed` job carries a translation.
+  if (state?.translation && state?.status === AI_JOB_STATUSES.Completed) {
+    return true;
+  }
+
+  return false;
+};
+
+/**
+ * Derive the single generation control's label and enabled state.
+ *
+ * ── The eight documented states ────────────────────────────────────────────
+ * | Condition                                        | Label                  | Enabled |
+ * |---------------------------------------------------|------------------------|---------|
+ * | No successful translation; idle                   | Generate Translation   | Yes     |
+ * | Successful translation exists                    | Regenerate Translation | Yes     |
+ * | Generation running                               | Translating...         | No      |
+ * | Cancellation pending                             | Cancelling...          | No      |
+ * | First generation failed                           | Generate Translation   | Yes     |
+ * | First generation cancelled                        | Generate Translation   | Yes     |
+ * | Regeneration failed, previous translation retained | Regenerate Translation | Yes     |
+ * | Regeneration cancelled, previous translation kept  | Regenerate Translation | Yes     |
+ *
+ * ── The order of the checks is load-bearing ───────────────────────────────
+ * The **cancellation pending** check comes before the **running** check,
+ * because a job that is being cancelled is *also* still running: the
+ * upstream request has not returned yet. The cancellation is the more
+ * specific fact, and the administrator needs to see it.
+ *
+ * The **running** check comes before the existence check, because a
+ * regeneration that is still running must not be described by the
+ * translation it has not produced yet.
+ *
+ * ── The existence check comes last ────────────────────────────────────────
+ * By the time it is reached the job is neither running nor being
+ * cancelled, so the question is the only one left: is there a
+ * successful translation to replace? The answer decides between the two
+ * labels, and the control is always enabled in this branch — the
+ * backend's own eligibility rules are enforced separately, by
+ * `canSubmitAiJob` and `resolveAiJobGenerationAction`.
+ *
+ * @param {object} state
+ * @returns {{
+ *   label: string,
+ *   disabled: boolean,
+ *   cancellationPending: boolean,
+ *   running: boolean,
+ *   hasSuccessfulTranslation: boolean
+ * }}
+ */
+export const resolveAiJobGenerationButton = (state) => {
+  // ── 1. A cancellation that has not been confirmed terminal ─────────────
+  //
+  // The upstream request is still in flight, so the control is disabled
+  // and the label says the cancellation is in progress. This is
+  // deliberately distinct from a *completed* cancellation.
+  if (isAiJobCancellationPending(state)) {
+    return {
+      label: AI_GENERATION_BUTTON_LABELS.Cancelling,
+      disabled: true,
+      cancellationPending: true,
+      running: true,
+      hasSuccessfulTranslation: hasSuccessfulAiJobTranslation(state)
+    };
+  }
+
+  // ── 2. A generation that is running ────────────────────────────────────
+  if (hasActiveAiJob(state)) {
+    return {
+      label: AI_GENERATION_BUTTON_LABELS.Translating,
+      disabled: true,
+      cancellationPending: false,
+      running: true,
+      hasSuccessfulTranslation: hasSuccessfulAiJobTranslation(state)
+    };
+  }
+
+  // ── 3. Idle, failed or cancelled ───────────────────────────────────────
+  //
+  // The only remaining question is whether a successful translation
+  // exists. A first generation that failed or was cancelled leaves
+  // none, so the label says "Generate"; a failed or cancelled
+  // *regeneration* keeps the previous one, so the label says
+  // "Regenerate".
+  const hasTranslation = hasSuccessfulAiJobTranslation(state);
+
+  return {
+    label: hasTranslation
+      ? AI_GENERATION_BUTTON_LABELS.Regenerate
+      : AI_GENERATION_BUTTON_LABELS.Generate,
+    disabled: false,
+    cancellationPending: false,
+    running: false,
+    hasSuccessfulTranslation: hasTranslation
+  };
+};
+
+/**
+ * Whether an incoming job response is **older** than the one the client
+ * already has.
+ *
+ * ── Why the guard exists ──────────────────────────────────────────────────
+ * Four things can fetch a job concurrently: the initial restoration, a
+ * SignalR notification, a reconnect and a polling tick. A response for
+ * an **older** job can therefore arrive after a **newer** job has
+ * already been installed — and installing it would replace the newer
+ * job's result with the older job's, which is exactly the "a late
+ * response from an older job overwrites a newer successful draft" bug.
+ *
+ * The guard compares the two jobs' creation timestamps. It is a
+ * **monotonicity** guard, not an identity guard: a response for the
+ * *same* job is always accepted (that is an ordinary polling tick),
+ * and a response for a **different** job is accepted only when it is
+ * newer than the job the client is tracking.
+ *
+ * @param {object} state
+ * @param {object} incomingJob The job, as the backend returned it.
+ * @returns {boolean} True when the response must be discarded.
+ */
+export const isStaleAiJobResponse = (state, incomingJob) => {
+  const incomingJobId = incomingJob?.id ?? incomingJob?.jobId ?? null;
+  if (!incomingJobId) return false;
+
+  // The same job: an ordinary refetch. Never stale.
+  if (incomingJobId === state?.jobId) return false;
+
+  // The client tracks no job: there is nothing to be stale against.
+  if (!state?.jobId) return false;
+
+  const incomingCreatedAt = Date.parse(incomingJob?.createdAt ?? '');
+  const currentCreatedAt = Date.parse(state?.createdAt ?? '');
+
+  // A timestamp that cannot be read is not evidence of staleness. The
+  // response is accepted, and the ordinary replacement rules apply.
+  if (Number.isNaN(incomingCreatedAt) || Number.isNaN(currentCreatedAt)) {
+    return false;
+  }
+
+  return incomingCreatedAt < currentCreatedAt;
+};
+
+/**
  * Whether a new job may be submitted.
  *
  * A new job may be submitted only when there is **no active job** and no
@@ -237,8 +503,61 @@ export const isTerminalAiJob = (state) =>
 export const canSubmitAiJob = (state) => {
   if (hasActiveAiJob(state)) return false;
   if (state?.isCancelling) return false;
-  if (state?.cancelRequested) return false;
+  if (isAiJobCancellationPending(state)) return false;
   return true;
+};
+
+/**
+ * Whether the Steam search results list must be hidden.
+ *
+ * ── Why the list is hidden at all ──────────────────────────────────────────
+ * The results list is the only control that changes the **selected Steam
+ * game**, and the selected game is the *source* of a running generation.
+ * Changing it while a generation is in flight would be incoherent: the
+ * administrator would be looking at a generation for Game A while the
+ * panel claimed Game B was the source. So the list is hidden for the
+ * duration of the operation.
+ *
+ * ── Why this is derived, never timed ───────────────────────────────────────
+ * The visibility is derived from the **actual job lifecycle state**, and
+ * never from a timeout or a delay. A timeout would restore the list at a
+ * moment unrelated to the job's real state — either too early (the
+ * generation is still running) or too late (the generation has finished
+ * and the administrator is left staring at a hidden list). The lifecycle
+ * state is the only fact that knows when the operation is over.
+ *
+ * ── The pending cancellation is still an operation ─────────────────────────
+ * A cancellation request that has **not** been confirmed terminal means
+ * the upstream request is still in flight. The job is still active, so
+ * the list stays hidden. Restoring it merely because the cancel endpoint
+ * answered `202 Accepted` would be wrong: the request was only
+ * *recorded*, and the operation is still running.
+ *
+ * ── The terminal states restore the list ───────────────────────────────────
+ * `Completed`, `Failed` and `Cancelled` are all terminal, and all three
+ * restore the list — including `Failed` and `Cancelled`, where there is
+ * no successful draft to show but the administrator may well want to
+ * pick a different game and try again.
+ *
+ * @param {object} state
+ * @returns {boolean} True when the results list must be hidden.
+ */
+export const shouldHideSteamSearchResults = (state) => {
+  // A job is running.
+  if (hasActiveAiJob(state)) return true;
+
+  // A cancellation has been requested but the backend has not yet
+  // confirmed a terminal state: the upstream request is still in flight,
+  // so the operation is still active.
+  if (isAiJobCancellationPending(state)) return true;
+
+  // The cancel request itself is still in flight.
+  if (state?.isCancelling) return true;
+
+  // A job has reached a terminal state — `Completed`, `Failed` or
+  // `Cancelled` — or there is no job at all. Either way the operation is
+  // over and the list is restored.
+  return false;
 };
 
 /**
@@ -252,6 +571,61 @@ export const canSubmitAiJob = (state) => {
  */
 export const canRetryAiJob = (state) =>
   isTerminalAiJobStatus(state?.status);
+
+/**
+ * Decide how the single generation control must act.
+ *
+ * ── Why this exists ────────────────────────────────────────────────────────
+ * The admin UI exposes exactly **one** generation action, labelled
+ * "Regenerate Translation". It has to cover three situations:
+ *
+ *   * there is **no** job at all — the administrator wants a first
+ *     translation;
+ *   * there is a **terminal** job (completed, failed or cancelled) —
+ *     the administrator wants another attempt;
+ *   * there is an **active** job — the control must not start anything.
+ *
+ * ── The two terminal situations differ in the endpoint they use ───────────
+ * A **failed or cancelled** job has no result to replace, so a fresh
+ * *create* request is the honest operation: it starts a new job from
+ * the currently selected Steam game.
+ *
+ * A **completed** job *does* have a result, and the administrator is
+ * asking for that result to be replaced. The backend's *retry* endpoint
+ * is exactly that operation: it creates a **new** job that points back
+ * at the job it replaces, so the attempt chain stays readable while the
+ * old row is never reset, revived or reactivated.
+ *
+ * The retry endpoint refuses a job that is not terminal, so it is
+ * exactly right for the completed case and exactly wrong for the
+ * failed case — where the create endpoint is used instead.
+ *
+ * @param {object} state
+ * @returns {'create'|'retry'|null}
+ *   The operation to perform, or `null` when no generation may start.
+ */
+export const resolveAiJobGenerationAction = (state) => {
+  // An active job occupies the Admin's one-active-job slot.
+  if (hasActiveAiJob(state)) return null;
+
+  // A cancel request that has not been confirmed terminal still holds
+  // the upstream request, so nothing may be started in that window.
+  if (state?.isCancelling) return null;
+  if (isAiJobCancellationPending(state)) return null;
+
+  // No job at all: a first translation is a create.
+  if (!state?.jobId) return 'create';
+
+  // A completed job is replaced through the retry endpoint, which
+  // preserves the attempt chain.
+  if (state?.status === AI_JOB_STATUSES.Completed) return 'retry';
+
+  // A failed or cancelled job has nothing to replace: a fresh create
+  // starts over from the currently selected Steam game.
+  if (isTerminalAiJobStatus(state?.status)) return 'create';
+
+  return null;
+};
 
 /**
  * Whether a draft edit may be persisted right now.
@@ -285,6 +659,152 @@ export const canSaveAiJobDraft = (state) =>
 export const canEditAiJobDraft = (state) => {
   if (!state?.jobId) return true;
   return state?.status === AI_JOB_STATUSES.Completed;
+};
+
+/**
+ * Whether a job's draft belongs to the product that is on screen.
+ *
+ * ── Why this is needed ─────────────────────────────────────────────────────
+ * The `AiJobProvider` is mounted **once** around the admin `Outlet`, so
+ * the job context is shared across **all** admin pages and it survives
+ * product navigation. The provider also restores the Admin's most recent
+ * job on mount, and it deliberately restores a `Completed` job — that
+ * job may carry a persisted draft.
+ *
+ * The consequence is that the job on screen can describe a **different**
+ * product from the one the form is editing. Applying such a draft
+ * writes the other product's description — and, when the name field is
+ * blank, the other product's Steam title — into this product's form.
+ * That is a data-integrity defect, not a cosmetic one.
+ *
+ * ── The rule ───────────────────────────────────────────────────────────────
+ * A job is **scoped to a product** when it was created as an `Edit` of
+ * that exact product. Two facts decide it:
+ *
+ *   * the job's **operation type** — an `Edit` job is bound to a
+ *     product; a `Create` job is not bound to any product, because the
+ *     product it describes does not exist yet. A `Create` job is
+ *     therefore never scoped to a product, and it is never *applicable*
+ *     to an `Edit` form;
+ *   * the job's **product id** — it must be the very product the form
+ *     is editing.
+ *
+ * The comparison is on the **normalized** identifiers, so a
+ * differently-cased GUID still matches the product it names.
+ *
+ * ── Failing closed ─────────────────────────────────────────────────────────
+ * The rule is deliberately **strict** in the safe direction. When the
+ * job's own identity is missing — it carries no operation type, or an
+ * operation type that is neither `Create` nor `Edit` — the job is
+ * treated as **not** scoped to any product. An unknown identity is not
+ * evidence of a match.
+ *
+ * @param {object} job The job's identity — `operationType`, `productId`.
+ * @param {string|null|undefined} productId The product the form edits.
+ * @returns {boolean} True when the job belongs to that product.
+ */
+export const isAiJobScopedToProduct = (job, productId) => {
+  const target = normalizeAiJobProductId(productId);
+  if (!target) return false;
+
+  const operationType = typeof job?.operationType === 'string'
+    ? job.operationType.trim()
+    : '';
+
+  // Only an `Edit` job is bound to a product.
+  if (operationType !== AI_JOB_OPERATION_TYPES.Edit) return false;
+
+  // The job must name the very product the form is editing.
+  return normalizeAiJobProductId(job?.productId) === target;
+};
+
+/**
+ * Whether a draft may be applied to the product that is on screen.
+ *
+ * ── The rule ───────────────────────────────────────────────────────────────
+ * A draft is applicable when it belongs to the product on screen, **or**
+ * when it belongs to no product at all and the form is creating one.
+ *
+ * The second clause matters: a `Create` job is not bound to a product —
+ * the product it describes does not exist yet — so on the **Create**
+ * page the draft is applicable, and on the **Edit** page it is not.
+ * The draft still describes a Steam game, and the administrator chose
+ * that game; the product the form creates is the one being described.
+ *
+ * An `Edit` job, by contrast, is bound to exactly one product. It may
+ * only be applied to **that** product.
+ *
+ * @param {object} job The job's identity — `operationType`, `productId`.
+ * @param {string|null|undefined} productId The product the form edits.
+ * @param {string|null|undefined} operationType The form's operation type.
+ * @returns {boolean} True when the draft may be applied.
+ */
+export const isAiJobDraftApplicableToProduct = (job, productId, operationType) => {
+  const formOperation = typeof operationType === 'string'
+    ? operationType.trim()
+    : '';
+
+  // The form creates a product: a `Create` draft applies, and an
+  // `Edit` draft does not — it describes a product that already exists.
+  if (formOperation === AI_JOB_OPERATION_TYPES.Create) {
+    const jobOperation = typeof job?.operationType === 'string'
+      ? job.operationType.trim()
+      : '';
+
+    return jobOperation === AI_JOB_OPERATION_TYPES.Create;
+  }
+
+  // The form edits a product: only that product's own draft applies.
+  return isAiJobScopedToProduct(job, productId);
+};
+
+/**
+ * Decide which operation the single generation control must perform,
+ * **scoped to the product on screen**.
+ *
+ * ── Why the scoping matters ────────────────────────────────────────────────
+ * `resolveAiJobGenerationAction` decides between a **retry** (replace
+ * the visible result, through the retry endpoint) and a **create** (start
+ * a fresh attempt).
+ *
+ * The retry endpoint creates a replacement that **inherits the replaced
+ * job's identity** — the backend preserves the replaced job's
+ * `operationType` and `productId` on the replacement. That is exactly
+ * right when the replaced job belongs to the product being edited, and
+ * exactly wrong when it does not: retrying Product A's completed job
+ * while editing Product B would create a replacement bound to **Product
+ * A**, and its result would then be offered as Product B's draft.
+ *
+ * The rule is therefore:
+ *
+ *   * a completed job that **belongs to this product** → a **retry**;
+ *   * a completed job that belongs to **another** product → a **create**,
+ *     because a replacement must be created *for this product*.
+ *
+ * The second clause is the important one: the job is never discarded and
+ * never mutated. It simply does not act as the basis of a replacement
+ * for a different product.
+ *
+ * @param {object} state The job state.
+ * @param {string|null|undefined} productId The product the form edits.
+ * @param {string|null|undefined} operationType The form's operation type.
+ * @returns {'create'|'retry'|null}
+ */
+export const resolveAiJobGenerationActionForProduct = (
+  state,
+  productId,
+  operationType
+) => {
+  const action = resolveAiJobGenerationAction(state);
+  if (action !== 'retry') return action;
+
+  // The completed job is the basis of the replacement. It may only be
+  // that basis when it belongs to the product being edited.
+  if (isAiJobDraftApplicableToProduct(state, productId, operationType)) {
+    return 'retry';
+  }
+
+  return 'create';
 };
 
 /**
@@ -369,8 +889,19 @@ export const aiJobElapsedMs = (state, now = Date.now()) => {
  * A job-creation request was issued.
  *
  * The previous error is cleared, so a retry never shows a stale
- * outcome, and the previous draft is preserved: a failed submission
- * must never destroy the administrator's work.
+ * outcome.
+ *
+ * ── The pending draft ──────────────────────────────────────────────────────
+ * The **previous** translation and the administrator's edits to it are
+ * deliberately **preserved** while the new job runs. A generation that
+ * has not succeeded yet must never be able to destroy a draft that is
+ * still perfectly good: the administrator may be looking at the old
+ * text while the new one is being produced, and if the new one fails
+ * the old one has to still be there.
+ *
+ * The draft therefore survives the *start* of a generation, and is
+ * replaced only when the new generation **succeeds** — which is what
+ * `succeedAiJobFetch` and `succeedAiJobSubmission` do.
  *
  * @param {object} state
  * @returns {object} The next state.
@@ -386,6 +917,18 @@ export const startAiJobSubmission = (state) => ({
  *
  * The job is `Queued`: the backend accepted the request and the worker
  * has not claimed it yet. No upstream call has happened.
+ *
+ * ── The one-current-draft rule ─────────────────────────────────────────────
+ * The new job is a **different** job from the one the client was
+ * showing, so the previous translation stops being the current draft.
+ * It is cleared here — not when the new result arrives — because from
+ * this moment on the previous translation is **not** the one the
+ * administrator is working with, and it must not remain applicable
+ * through "Apply to Form".
+ *
+ * The history is not touched: the previous job record still exists on
+ * the server, with its own status and its own result, for the
+ * retention period.
  *
  * @param {object} state
  * @param {object} job The created job, as the backend returned it.
@@ -403,6 +946,21 @@ export const succeedAiJobSubmission = (state, job) => ({
   error: null,
   errorCode: job?.errorCode ?? null,
   errorMessage: job?.errorMessage ?? null,
+  // The new job is the one current draft. The previous translation is
+  // no longer shown and no longer applicable.
+  translation: null,
+  // The **last successful** translation is remembered even though the
+  // current draft is cleared: the generation button's label depends on
+  // whether a successful translation exists, and a regeneration that
+  // has not succeeded yet does not make the previous one disappear.
+  lastSuccessfulTranslation: state?.lastSuccessfulTranslation ?? null,
+  // The remembered **name** is remembered with it, for the same reason.
+  // A regeneration that has not succeeded yet must not change which
+  // game the remembered draft describes.
+  lastSuccessfulProductName: state?.lastSuccessfulProductName ?? '',
+  editedDraft: '',
+  editedDraftDirty: false,
+  draftSaveState: AI_DRAFT_SAVE_STATES.Idle,
   isSubmitting: false,
   isCancelling: false,
   isRestoring: false
@@ -444,6 +1002,27 @@ export const readAiJobTranslationText = (translation) => {
 };
 
 /**
+ * Read the product name out of a job's persisted draft.
+ *
+ * The name is stored **inside the draft's own payload** by the backend,
+ * so it travels with the translated description. That is what makes the
+ * name and the description one indivisible snapshot: they always
+ * describe the same game, and the name survives a refresh, a
+ * navigation, or a logout and a later login, because it is persisted
+ * with the draft rather than held in the browser's memory.
+ *
+ * A draft persisted before the name was stored carries no name, and this
+ * reads it as an empty string — no name is invented for a legacy draft.
+ *
+ * @param {object|null|undefined} translation
+ * @returns {string} The draft's product name, or '' when absent.
+ */
+export const readAiJobProductName = (translation) => {
+  const name = translation?.productName;
+  return typeof name === 'string' ? name.trim() : '';
+};
+
+/**
  * Project a backend job onto the client's metadata fields.
  *
  * The draft fields are **deliberately excluded**: the draft is managed
@@ -477,6 +1056,36 @@ const projectAiJobMetadata = (job) => ({
  * either — the translation comes from the REST fetch, and only the REST
  * fetch is allowed to set it.
  *
+ * ── The correlation key ────────────────────────────────────────────────────
+ * The notification's job id is the **correlation key**, and the check
+ * is **fail-closed**: a notification is applied only when it carries a
+ * job id **and** that id is the id of the job the client is tracking.
+ *
+ * The previous check — "ignore the notification only when the payload's
+ * id is present, differs from the tracked id, **and** the client tracks
+ * a job" — let a payload **without** a usable id through whenever the
+ * client tracked no job. That notification then installed its status
+ * onto an empty state, which disabled the Generate control and hid the
+ * Steam results for a job the client never had. The backend always
+ * stamps `jobId` on the payload (see
+ * `Services/DTOs/AiGenerationJobNotification.cs`), so a payload without
+ * one is a contract violation, and a contract violation must never
+ * mutate the state.
+ *
+ * ── The terminal-never-reactivates rule ────────────────────────────────────
+ * The transition is **terminal-monotone**, exactly like
+ * `succeedAiJobFetch`: a terminal status is never replaced by an active
+ * one. The backend owns the state machine, and the backend never
+ * reactivates a terminal job — so a stale or out-of-order notification
+ * must not resurrect a finished job.
+ *
+ * The protocol carries no sequence number, so the client has **no
+ * ordering guarantee** on notifications. A notification for the tracked
+ * job that carries `Queued` or `Processing` may therefore arrive *after*
+ * the notification that carried the terminal status. Without this guard
+ * the job goes back to active, the control reads "Translating…" forever,
+ * and the Steam results list stays hidden.
+ *
  * @param {object} state
  * @param {object} payload The notification payload.
  * @returns {object} The next state.
@@ -484,18 +1093,30 @@ const projectAiJobMetadata = (job) => ({
 export const applyJobNotification = (state, payload) => {
   if (!payload || typeof payload !== 'object') return state;
 
-  const next = { ...state };
-
-  // The notification's job id is the correlation key. A notification
-  // for a job the client does not track is ignored, so a late
-  // notification from a previous job cannot revive it.
+  // ── The correlation check ────────────────────────────────────────────
+  //
+  // Fail-closed: without a usable job id on **both** sides, there is no
+  // correlation key, and an uncorrelated notification is discarded.
   const jobId = payload.jobId ?? null;
-  if (jobId && state.jobId && jobId !== state.jobId) {
+  if (!jobId || !state.jobId || jobId !== state.jobId) {
     return state;
   }
 
+  const next = { ...state };
+
   if (typeof payload.status === 'string' && payload.status) {
-    next.status = payload.status;
+    // ── The terminal-monotone guard ───────────────────────────────────
+    //
+    // A terminal job never returns to an active status. The guard is
+    // applied to the **incoming** status, exactly as the REST path
+    // applies it, so both paths agree on the invariant.
+    const incomingStatus = payload.status;
+    const reactivatesTerminal = isTerminalAiJobStatus(state.status)
+      && isActiveAiJobStatus(incomingStatus);
+
+    if (!reactivatesTerminal) {
+      next.status = incomingStatus;
+    }
   }
 
   if ('stage' in payload) {
@@ -533,6 +1154,26 @@ export const applyJobNotification = (state, payload) => {
  * This is the **authoritative** transition: REST is the source of truth,
  * and the SignalR notification only ever triggers this call.
  *
+ * ── The draft replacement rule ─────────────────────────────────────────────
+ * The client shows exactly **one** current translation draft. A job
+ * that has produced a result *is* that draft, so when the fetch
+ * installs a **different** job than the one the client was showing,
+ * the previous draft is replaced by the new one.
+ *
+ * The replacement is keyed on the **job id**, not on the status:
+ *
+ *   * the **same** job (a plain refetch of the job already on screen)
+ *     keeps the local draft exactly as it was — this is the ordinary
+ *     polling tick, and it must never fight the administrator's
+ *     unsaved edits;
+ *   * a **different** job is a *replacement*. The previous job's
+ *     translation and the administrator's edits to it are dropped, and
+ *     the new job's own draft becomes the working copy.
+ *
+ * The administrator's unsaved edits are only ever lost to a
+ * **replacement**, which is exactly the case the "Replace your edited
+ * translation?" confirmation exists for.
+ *
  * ── The edited-draft preservation rule ────────────────────────────────────
  * The server's copy of the draft does not contain the administrator's
  * unsaved edits. So the server's draft replaces the local one **only
@@ -552,6 +1193,16 @@ export const applyJobNotification = (state, payload) => {
  */
 export const succeedAiJobFetch = (state, job) => {
   if (!job || typeof job !== 'object') return state;
+
+  // ── The stale-response guard ───────────────────────────────────────────
+  //
+  // A response for an **older** job must never overwrite a newer job's
+  // result. Four things can fetch a job concurrently, so a late response
+  // for a superseded job can arrive after its replacement has already
+  // been installed.
+  if (isStaleAiJobResponse(state, job)) {
+    return state;
+  }
 
   const next = {
     ...state,
@@ -580,8 +1231,45 @@ export const succeedAiJobFetch = (state, job) => {
     next.errorMessage = state.errorMessage;
   }
 
+  // The replacement detection. A fetch for a **different** job is a
+  // replacement: the new job's result becomes the one current draft,
+  // and the previous job's translation and edits are dropped.
+  const incomingJobId = job?.id ?? job?.jobId ?? null;
+  const isReplacement = Boolean(incomingJobId)
+    && Boolean(state.jobId)
+    && incomingJobId !== state.jobId;
+
+  // ── The last successful translation ────────────────────────────────────
+  //
+  // A job that completed **with a translation** is the newest successful
+  // translation there is, and it becomes the remembered one. A job that
+  // failed, was cancelled, or completed without a translation does **not**
+  // change it: the previous successful translation survives, which is
+  // exactly what makes a failed or cancelled *regeneration* still say
+  // "Regenerate Translation".
+  const incomingSucceeded = next.status === AI_JOB_STATUSES.Completed
+    && Boolean(job?.translation)
+    && readAiJobTranslationText(job?.translation).length > 0;
+
+  next.lastSuccessfulTranslation = incomingSucceeded
+    ? job.translation
+    : (state?.lastSuccessfulTranslation ?? null);
+
+  // ── The last successful product name ────────────────────────────────────
+  //
+  // The name travels with the translation, inside the draft's own
+  // payload. A job that completed **with a translation** therefore
+  // brings its own name with it, and that name becomes the remembered
+  // one. A job that failed, was cancelled, or completed without a
+  // translation does **not** change it: the previous successful draft's
+  // name survives, so a failed or cancelled regeneration can never
+  // overwrite the name of the draft that is still on screen.
+  next.lastSuccessfulProductName = incomingSucceeded
+    ? readAiJobProductName(job?.translation)
+    : (state?.lastSuccessfulProductName ?? '');
+
   // The draft preservation rule.
-  if (!state.editedDraftDirty) {
+  if (isReplacement || !state.editedDraftDirty) {
     const serverDraft = typeof job?.editedDraft === 'string' ? job.editedDraft : '';
     const generatedText = readAiJobTranslationText(job?.translation);
 
@@ -596,6 +1284,13 @@ export const succeedAiJobFetch = (state, job) => {
       // own content, not an unsaved edit.
       next.editedDraft = generatedText;
       next.draftSaveState = AI_DRAFT_SAVE_STATES.Idle;
+    }
+
+    if (isReplacement) {
+      // The replacement carries its own working copy, so the previous
+      // job's unsaved edits are no longer dirty — they belonged to a
+      // draft that no longer exists.
+      next.editedDraftDirty = false;
     }
   }
 
@@ -744,6 +1439,14 @@ export const startAiJobRestore = (state) => ({
 export const startAiJobCancel = (state) => ({
   ...state,
   isCancelling: true,
+  // The cancellation is **requested** from this moment on, even before
+  // the backend has answered. The button must read "Cancelling..."
+  // immediately, not after a round-trip.
+  //
+  // The pending/terminal distinction is derived — not stored — so a
+  // cancellation that the backend has already confirmed terminal is
+  // never reported as pending.
+  cancelRequested: true,
   error: null
 });
 
@@ -782,6 +1485,13 @@ export const succeedAiJobCancel = (state, response) => {
  * The state is preserved: the job may still be running, and the
  * administrator must be able to try again.
  *
+ * ── The request flag is rolled back ──────────────────────────────────────
+ * The `cancelRequested` flag is set optimistically by
+ * `startAiJobCancel`, so the button could read "Cancelling..."
+ * immediately. A **failed** request must undo that: nothing was
+ * requested, so nothing is pending, and the control must become
+ * available again.
+ *
  * @param {object} state
  * @param {{ status: number, message: string }} error
  * @returns {object} The next state.
@@ -789,6 +1499,9 @@ export const succeedAiJobCancel = (state, response) => {
 export const failAiJobCancel = (state, error) => ({
   ...state,
   isCancelling: false,
+  // The request never reached the backend, so the optimistic flag is
+  // withdrawn. A flag the backend never set must not linger.
+  cancelRequested: false,
   error: error || null
 });
 
@@ -801,6 +1514,12 @@ export const failAiJobCancel = (state, error) => ({
  * with a fresh id that points back at the one it replaces. The client
  * therefore tracks the new id, and the old job's history stays
  * readable.
+ *
+ * ── The one-current-draft rule ─────────────────────────────────────────────
+ * The replacement job becomes the **one** current draft. The previous
+ * job's translation is cleared here, so it is neither displayed nor
+ * applicable through "Apply to Form" from this moment on. The old job's
+ * record itself is untouched on the server.
  *
  * @param {object} state
  * @param {object} job The replacement job.
@@ -819,8 +1538,15 @@ export const succeedAiJobRetry = (state, job) => ({
   errorCode: job?.errorCode ?? null,
   errorMessage: job?.errorMessage ?? null,
   // The replacement is a different job: the old job's draft does not
-  // carry over.
+  // carry over. The replacement's own draft becomes the working copy.
   translation: job?.translation ?? null,
+  // The previous successful translation is remembered: the replacement
+  // has not succeeded yet, so the label still says "Regenerate".
+  lastSuccessfulTranslation: state?.lastSuccessfulTranslation ?? null,
+  // The remembered name is remembered with it: the replacement has not
+  // succeeded yet, so it must not change which game the remembered
+  // draft describes.
+  lastSuccessfulProductName: state?.lastSuccessfulProductName ?? '',
   editedDraft: typeof job?.editedDraft === 'string' && job.editedDraft.length > 0
     ? job.editedDraft
     : readAiJobTranslationText(job?.translation),
@@ -926,6 +1652,12 @@ export const failAiJobDraftSave = (state, error) => ({
 export const discardAiJob = (state) => ({
   ...state,
   translation: null,
+  // The local discard removes the translation from the screen, so no
+  // successful translation remains known to the client.
+  lastSuccessfulTranslation: null,
+  // The remembered name goes with it: there is no successful draft
+  // left, so there is no name to remember.
+  lastSuccessfulProductName: '',
   editedDraft: '',
   editedDraftDirty: false,
   draftSaveState: AI_DRAFT_SAVE_STATES.Idle,
@@ -970,6 +1702,11 @@ export const succeedAiJobDraftDiscard = (state, job) => ({
   ...state,
   ...projectAiJobMetadata(job),
   translation: null,
+  // The generated result and the edited draft are gone from the server,
+  // so no successful translation remains known to the client either.
+  lastSuccessfulTranslation: null,
+  // The remembered name goes with it: the draft it belonged to is gone.
+  lastSuccessfulProductName: '',
   editedDraft: '',
   editedDraftDirty: false,
   draftSaveState: AI_DRAFT_SAVE_STATES.Idle,
@@ -1019,6 +1756,13 @@ export const invalidateAiJobApplicability = (state) => {
   const next = {
     ...state,
     translation: null,
+    // The translation described the previous name, so it is no longer a
+    // successful translation **of this product**. The remembered one is
+    // cleared with it, so the label falls back to "Generate".
+    lastSuccessfulTranslation: null,
+    // The remembered name is cleared with it: the draft it belonged to
+    // no longer describes this product.
+    lastSuccessfulProductName: '',
     error: null
   };
 
@@ -1031,69 +1775,6 @@ export const invalidateAiJobApplicability = (state) => {
 };
 
 /* ── Error classification ────────────────────────────────────────────────── */
-
-/**
- * Map an HTTP status onto a message the administrator can act on.
- *
- * The backend already sanitises its own error bodies, so the backend's
- * `message` is preferred when present. The fallbacks below cover the
- * cases where the body was empty or carried no message.
- *
- * The statuses follow the S3 contract:
- *
- *   400 invalid request
- *   401 the admin's session expired
- *   403 the caller is not an Admin
- *   404 the job does not exist, or does not belong to this Admin
- *   409 the Admin already has an active job, or the job is not eligible
- *   413 the request exceeded the upstream size limit
- *   422 the request was rejected as invalid
- *   429 the upstream is rate-limiting
- *   500 the server hit an unexpected problem
- *   502 the upstream service failed
- *   503 the feature is disabled or unconfigured
- *   504 the upstream timed out
- *
- * @param {number} status
- * @param {string} fallbackMessage
- * @returns {string}
- */
-export const describeAiJobError = (status, fallbackMessage) => {
-  switch (status) {
-    case 400:
-      return fallbackMessage
-        || 'The request was rejected. Check the product name, the Steam game and the operation.';
-    case 401:
-      return 'Your session has expired. Sign in again to manage AI description jobs.';
-    case 403:
-      return 'You do not have permission to manage AI description jobs.';
-    case 404:
-      return fallbackMessage
-        || 'The job could not be found. It may have expired or belong to another administrator.';
-    case 409:
-      return fallbackMessage
-        || 'You already have a description generation in progress. Cancel it before starting another.';
-    case 413:
-      return 'The request is too large to process. Shorten the product name and try again.';
-    case 422:
-      return 'The request was rejected as invalid. Check the job details and try again.';
-    case 429:
-      return 'The AI description service is busy right now. Please wait and try again.';
-    case 500:
-      return 'The server hit an unexpected problem. Please try again.';
-    case 502:
-      return 'The AI description service could not be reached. Please try again in a moment.';
-    case 503:
-      return fallbackMessage
-        || 'The AI description service is currently disabled.';
-    case 504:
-      return 'The AI description service took too long to respond. You can try again.';
-    case 0:
-      return 'Network error. Please check your backend connection.';
-    default:
-      return fallbackMessage || 'The AI description job request failed. Please try again.';
-  }
-};
 
 /**
  * The message shown when a cancellation has been requested but the

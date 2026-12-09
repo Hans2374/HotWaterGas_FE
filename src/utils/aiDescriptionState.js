@@ -12,9 +12,8 @@
  * **job's** lifecycle, and they live in `utils/aiJobState.js`.
  *
  * What stays here is the **draft**: the text the administrator edits,
- * the platform they choose, the replacement confirmation and the
- * discard. Those rules are unchanged, because the asynchronous model
- * did not alter them.
+ * the replacement confirmation and the discard. Those rules are
+ * unchanged, because the asynchronous model did not alter them.
  *
  * ── The rules this module owns ────────────────────────────────────────────
  * The interesting rules of this feature are all about *when* state may
@@ -30,9 +29,12 @@
  *     server, so it is confirmed too — the action cannot be undone;
  *   * a response for an old product name or an old Steam selection must
  *     never replace the current draft;
- *   * a discarded draft must leave the product form exactly as it was;
- *   * a multi-platform result must never be reduced to one platform
- *     without the administrator's explicit choice.
+ *   * a discarded draft must leave the product form exactly as it was.
+ *
+ * There is deliberately **no platform choice** in this module. Steam is
+ * the source of platform information, so the retrieved list is
+ * authoritative and is resolved when the result is applied — there is
+ * no administrator decision to record, and therefore no state to keep.
  *
  * Expressing those rules as pure functions — rather than as scattered
  * `setState` calls inside a component — is what makes them verifiable
@@ -47,18 +49,14 @@
  *   translation: object|null,
  *   text: string,
  *   isConfirmingReplace: boolean,
- *   isConfirmingRetry: boolean,
- *   isConfirmingDiscard: boolean,
- *   chosenPlatform: string|null
+ *   isConfirmingDiscard: boolean
  * }}
  */
 export const createAiDescriptionState = () => ({
   translation: null,
   text: '',
   isConfirmingReplace: false,
-  isConfirmingRetry: false,
-  isConfirmingDiscard: false,
-  chosenPlatform: null
+  isConfirmingDiscard: false
 });
 
 /**
@@ -79,10 +77,6 @@ export const isStaleAiDescriptionResponse = (responseRequestId, currentRequestId
 /**
  * A translation was installed as the draft.
  *
- * The **platform choice is reset**: the previous choice referred to the
- * previous result's platform list, and carrying it over would apply a
- * stale decision to a new set of platforms.
- *
  * This is a *draft* transition, not a request transition: it says what
  * the draft becomes, and it never says how the result was obtained. The
  * request's own transitions live in `utils/aiJobState.js`.
@@ -97,9 +91,7 @@ export const installAiDescriptionTranslation = (state, translation, text) => ({
   translation,
   text: typeof text === 'string' ? text : '',
   isConfirmingReplace: false,
-  isConfirmingRetry: false,
-  isConfirmingDiscard: false,
-  chosenPlatform: null
+  isConfirmingDiscard: false
 });
 
 /**
@@ -117,9 +109,7 @@ export const discardAiDescription = (state) => ({
   translation: null,
   text: '',
   isConfirmingReplace: false,
-  isConfirmingRetry: false,
-  isConfirmingDiscard: false,
-  chosenPlatform: null
+  isConfirmingDiscard: false
 });
 
 /**
@@ -143,7 +133,6 @@ export const editAiDescriptionText = (state, text) => ({
 export const requestAiDescriptionReplaceConfirmation = (state) => ({
   ...state,
   isConfirmingReplace: true,
-  isConfirmingRetry: false,
   isConfirmingDiscard: false
 });
 
@@ -160,31 +149,7 @@ export const requestAiDescriptionReplaceConfirmation = (state) => ({
 export const requestAiDescriptionDiscardConfirmation = (state) => ({
   ...state,
   isConfirmingReplace: false,
-  isConfirmingRetry: false,
   isConfirmingDiscard: true
-});
-
-/**
- * Ask for confirmation before retrying a job that holds an edited
- * draft.
- *
- * A retry replaces the visible translation and the administrator's
- * edits exactly as a regeneration does — the replacement job carries no
- * draft — so the retry path needs the same confirmation the
- * regeneration path already has.
- *
- * The two confirmations are **distinct flags** rather than one flag
- * with a value, so the panel can word each of them for the action it
- * is actually about to take.
- *
- * @param {object} state
- * @returns {object} The next state.
- */
-export const requestAiDescriptionRetryConfirmation = (state) => ({
-  ...state,
-  isConfirmingReplace: false,
-  isConfirmingRetry: true,
-  isConfirmingDiscard: false
 });
 
 /**
@@ -198,23 +163,6 @@ export const requestAiDescriptionRetryConfirmation = (state) => ({
 export const cancelAiDescriptionReplaceConfirmation = (state) => ({
   ...state,
   isConfirmingReplace: false,
-  isConfirmingRetry: false,
-  isConfirmingDiscard: false
-});
-
-/**
- * The administrator declined to retry the job.
- *
- * The draft and its edits are untouched, and the job is untouched: no
- * replacement job is created.
- *
- * @param {object} state
- * @returns {object} The next state.
- */
-export const cancelAiDescriptionRetryConfirmation = (state) => ({
-  ...state,
-  isConfirmingReplace: false,
-  isConfirmingRetry: false,
   isConfirmingDiscard: false
 });
 
@@ -230,15 +178,11 @@ export const cancelAiDescriptionRetryConfirmation = (state) => ({
 export const cancelAiDescriptionDiscardConfirmation = (state) => ({
   ...state,
   isConfirmingReplace: false,
-  isConfirmingRetry: false,
   isConfirmingDiscard: false
 });
 
 /**
  * The administrator confirmed the replacement.
- *
- * The platform choice is reset, because the new result carries a
- * different platform list.
  *
  * @param {object} state
  * @returns {object} The next state.
@@ -246,33 +190,11 @@ export const cancelAiDescriptionDiscardConfirmation = (state) => ({
 export const confirmAiDescriptionReplace = (state) => ({
   ...state,
   isConfirmingReplace: false,
-  isConfirmingRetry: false,
-  isConfirmingDiscard: false,
-  chosenPlatform: null
-});
-
-/**
- * The administrator confirmed the retry.
- *
- * The platform choice is reset, because the replacement job carries a
- * different platform list.
- *
- * @param {object} state
- * @returns {object} The next state.
- */
-export const confirmAiDescriptionRetry = (state) => ({
-  ...state,
-  isConfirmingReplace: false,
-  isConfirmingRetry: false,
-  isConfirmingDiscard: false,
-  chosenPlatform: null
+  isConfirmingDiscard: false
 });
 
 /**
  * The administrator confirmed the permanent discard.
- *
- * The platform choice is reset, because the discarded result carried a
- * different platform list.
  *
  * @param {object} state
  * @returns {object} The next state.
@@ -280,22 +202,5 @@ export const confirmAiDescriptionRetry = (state) => ({
 export const confirmAiDescriptionDiscard = (state) => ({
   ...state,
   isConfirmingReplace: false,
-  isConfirmingRetry: false,
-  isConfirmingDiscard: false,
-  chosenPlatform: null
-});
-
-/**
- * The administrator chose the platform to persist.
- *
- * The choice is explicit by construction: there is no path that derives
- * a platform from the returned list without the administrator acting.
- *
- * @param {object} state
- * @param {string|null} platform The chosen platform, or null to clear.
- * @returns {object} The next state.
- */
-export const selectAiDescriptionPlatform = (state, platform) => ({
-  ...state,
-  chosenPlatform: platform ?? null
+  isConfirmingDiscard: false
 });

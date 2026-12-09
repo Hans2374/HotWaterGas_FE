@@ -64,13 +64,20 @@ export const SteamAiDescriptionSection = ({
   hasSearched,
   onSearch,
   onSelectCandidate,
-  onClearSelection,
 
   // ── The AI panel ──────────────────────────────────────────────────────────
   aiPanelProps,
 
   // ── The shared busy state ─────────────────────────────────────────────────
-  isDisabled = false
+  isDisabled = false,
+
+  /**
+   * Whether the Steam search results list must be hidden.
+   *
+   * It is hidden while an AI generation is active, and it is derived from
+   * the job lifecycle state by the caller — never from a timeout.
+   */
+  hideResults = false
 }) => {
   /**
    * The query is owned by the parent.
@@ -108,11 +115,6 @@ export const SteamAiDescriptionSection = ({
           <Search size={15} aria-hidden="true" />
           Steam Game Search &amp; AI Description
         </h3>
-        <p className="steam-ai-hint">
-          Find the game on Steam, then let the AI translate its store description into
-          Vietnamese. The Steam selection is only a source for the translation — it is never
-          saved with the product.
-        </p>
       </div>
 
       {/* ── The search query ──────────────────────────────────────────────── */}
@@ -121,7 +123,12 @@ export const SteamAiDescriptionSection = ({
           Product Name (Search)
         </label>
 
-        <div className={`steam-search-input-wrap ${isSearchDisabled ? 'is-disabled' : ''}`}>
+        {/* The wrapper mirrors the *field's* own state, not the search
+            button's. An empty query or a running search disables the
+            button only — the field the administrator types into stays
+            editable, so it must not be dimmed or given a prohibited
+            cursor. */}
+        <div className={`steam-search-input-wrap ${isDisabled ? 'is-disabled' : ''}`}>
           <input
             id="field-steam-search-query"
             className="form-input steam-search-input"
@@ -155,11 +162,6 @@ export const SteamAiDescriptionSection = ({
             )}
           </button>
         </div>
-
-        <span className="input-hint">
-          This field is only the Steam search query. The product&apos;s own name is set in
-          Basic Information below.
-        </span>
       </div>
 
       {/* ── The Steam search panel ───────────────────────────────────────── */}
@@ -175,7 +177,7 @@ export const SteamAiDescriptionSection = ({
         hasSearched={hasSearched}
         onSearch={onSearch}
         onSelect={onSelectCandidate}
-        onClearSelection={onClearSelection}
+        hideResults={hideResults}
         isDisabled={isDisabled}
       />
 

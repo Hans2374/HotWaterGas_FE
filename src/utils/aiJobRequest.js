@@ -33,6 +33,9 @@
  */
 
 import { normalizeAiDescriptionSteamAppId } from './aiDescriptionRequest.js';
+import { describeAiJobError } from './aiJobErrorMessages.js';
+
+export { describeAiJobError };
 
 /** The public backend route. React calls the .NET backend only. */
 export const AI_JOB_ENDPOINT = '/api/admin/ai-generation-jobs';
@@ -113,6 +116,201 @@ export const buildAiJobRequest = ({
 });
 
 /**
+ * The sentinel for "the caller deliberately supplied no identity".
+ *
+ * A retry request that carries no identity is a **positive instruction**
+ * to reuse the replaced job's own identity — it is the backend's
+ * documented backward-compatible behaviour. It must therefore be
+ * requested **explicitly**, never inferred from a field that failed to
+ * normalize.
+ */
+export const AI_JOB_RETRY_IDENTITY_ABSENT = 'absent';
+
+/**
+ * The sentinel for "the caller is supplying a replacement identity".
+ *
+ * The pair must be complete and valid. Anything else is refused before
+ * dispatch, so a malformed identity can never be mistaken for a request
+ * to reuse the replaced job's identity.
+ */
+export const AI_JOB_RETRY_IDENTITY_PRESENT = 'identity';
+
+/**
+ * Build the retry request body.
+ *
+ * The body carries the **currently selected** Steam game's identity, so a
+ * replacement job is generated for the game the administrator has
+ * selected rather than the game the replaced job was generated for.
+ *
+ * The Steam App ID and the product name are one **atomic identity**:
+ * the App ID identifies the Steam app, and the name is the title context
+ * the upstream service compares that app's title against. A body that
+ * carries one without the other is **incoherent** and the backend
+ * rejects it. This helper therefore returns the two fields together and
+ * never mixes one supplied field with an absent one.
+ *
+ * **This helper fails closed.** The backend reads a null/null body as
+ * "reuse the replaced job's identity", so an invalid or partial
+ * identity must never be normalized into that payload — doing so would
+ * silently regenerate the previous game, which is the defect this whole
+ * change exists to fix. Only an **explicitly absent** identity may
+ * produce it; anything malformed or partial is **refused before
+ * dispatch** instead.
+ *
+ * @param {object} source
+ * @param {string} source.productName
+ * @param {number|string|null|undefined} source.steamAppId
+ * @param {'absent'|'identity'} [source.intent]
+ *   `'absent'` (the default) means "the caller has no replacement
+ *   identity to send" and yields the legacy null/null payload.
+ *   `'identity'` means "the caller is supplying a replacement identity"
+ *   and requires a **complete, valid** pair.
+ * @returns {{ ok: true, productName: string|null, steamAppId: number|null }
+ *   | { ok: false, reason: string }}
+ */
+export const buildAiJobRetryRequest = ({
+  productName,
+  steamAppId,
+  intent = AI_JOB_RETRY_IDENTITY_ABSENT
+} = {}) => {
+  const rawAppId = steamAppId;
+  const rawName = typeof productName === 'string' ? productName.trim() : '';
+
+  // Did the caller supply an App ID **at all**? This is checked against
+  // the **raw** value, before normalization, because normalization maps
+  // a malformed App ID and an absent one onto the same `null`. Only the
+  // raw value can tell "not supplied" from "supplied but unusable".
+  const appIdSupplied = rawAppId !== null && rawAppId !== undefined && rawAppId !== '';
+  const nameSupplied = typeof productName === 'string' && productName.trim() !== '';
+
+  // ── An unknown intent is refused ─────────────────────────────────────
+  //
+  // The intent is the only thing that separates "no identity" from
+  // "an unusable identity", so an intent the helper does not recognise
+  // cannot be interpreted at all. It is refused — never defaulted.
+  if (intent !== AI_JOB_RETRY_IDENTITY_ABSENT && intent !== AI_JOB_RETRY_IDENTITY_PRESENT) {
+    return {
+      ok: false,
+      reason: 'The retry request does not declare a valid identity intent.'
+    };
+  }
+
+  // ── Intent 1: the caller deliberately supplies no identity ──────────
+  //
+  // The legacy payload is produced **only** here, and only when the
+  // caller asked for it. Nothing else may reach this return.
+  if (intent === AI_JOB_RETRY_IDENTITY_ABSENT) {
+    // A supplied identity combined with an absent intent is
+    // **contradictory**: the caller says "there is nothing to send" while
+    // sending something. The backend would read the legacy payload as
+    // "reuse the replaced job's identity" and silently regenerate the
+    // previous game — the very defect this change exists to fix. The
+    // contradiction is refused rather than resolved in either
+    // direction.
+    if (appIdSupplied || nameSupplied) {
+      return {
+        ok: false,
+        reason: 'The retry request supplies an identity while declaring it absent.'
+      };
+    }
+
+    return { ok: true, productName: null, steamAppId: null };
+  }
+
+  // ── Intent 2: the caller is supplying a replacement identity ───────
+  //
+  // Both halves must be present and valid. A failure here is **refused**,
+  // never normalized away, because the only payload the backend would
+  // accept from a partial identity is the legacy one — and sending that
+  // would regenerate the previous game.
+  if (!appIdSupplied && !nameSupplied) {
+    // Neither half was supplied, yet the caller asked for an identity.
+    // That is a caller bug, not a legacy request: the legacy request
+    // would have used the explicit `'absent'` intent.
+    return {
+      ok: false,
+      reason: 'Select a Steam game before generating a description.'
+    };
+  }
+
+  if (!appIdSupplied) {
+    // A name with no App ID is an incomplete pair.
+    return {
+      ok: false,
+      reason: 'A Steam App ID is required alongside the product name.'
+    };
+  }
+
+  const normalizedAppId = normalizeAiDescriptionSteamAppId(rawAppId);
+
+  if (normalizedAppId === null) {
+    // The App ID was supplied but is malformed or out of range. It is
+    // refused — it is **not** treated as absent, and the legacy payload
+    // is **not** substituted.
+    return {
+      ok: false,
+      reason: 'Select a valid Steam game before generating a description.'
+    };
+  }
+
+  if (!nameSupplied) {
+    // An App ID with no usable name is an incomplete pair.
+    return {
+      ok: false,
+      reason: 'A product name is required alongside the Steam App ID.'
+    };
+  }
+
+  return { ok: true, productName: rawName, steamAppId: normalizedAppId };
+};
+
+/**
+ * Validate that a retry request body may be dispatched.
+ *
+ * Mirrors the builder's fail-closed rule: only an explicitly absent
+ * identity — the legacy backward-compatible request — may produce the
+ * null/null payload. An invalid or partial identity is refused here, so
+ * it can never be sent and can never be mistaken for a request to reuse
+ * the replaced job's identity.
+ *
+ * @param {object} body
+ * @returns {{ ok: boolean, reason: string }}
+ */
+export const validateAiJobRetryRequest = (body = {}) => {
+  if (body?.ok === false) {
+    return { ok: false, reason: body.reason ?? '' };
+  }
+
+  if (body?.ok !== true) {
+    return { ok: false, reason: 'The retry request could not be built.' };
+  }
+
+  const appId = body.steamAppId;
+  const name = body.productName;
+
+  // The legacy payload: both halves absent. Legal, and only reachable
+  // through the explicit `'absent'` intent.
+  if (appId === null && name === null) {
+    return { ok: true, reason: '' };
+  }
+
+  // Anything else must be a complete, valid pair.
+  if (appId === null || name === null) {
+    return { ok: false, reason: 'The retry request carries an incomplete identity.' };
+  }
+
+  if (normalizeAiDescriptionSteamAppId(appId) === null) {
+    return { ok: false, reason: 'The retry request carries an invalid Steam App ID.' };
+  }
+
+  if (typeof name !== 'string' || name.trim() === '') {
+    return { ok: false, reason: 'The retry request carries an invalid product name.' };
+  }
+
+  return { ok: true, reason: '' };
+};
+
+/**
  * Decide whether the request may be sent.
  *
  * The rules follow the backend's own:
@@ -181,68 +379,4 @@ export const validateAiJobRequest = ({
   }
 
   return { ok: true, reason: '' };
-};
-
-/**
- * Map an HTTP status onto a message the administrator can act on.
- *
- * The backend already sanitises its own error bodies, so the backend's
- * `message` is preferred when present. The fallbacks below cover the
- * cases where the body was empty or carried no message.
- *
- * ── The statuses that are specific to this feature ─────────────────────────
- *   409 the Admin already has an active job (the one-active-job rule), or
- *      the job is not eligible for the requested operation — for example a
- *      draft save against a job that is not `Completed`;
- *   202 the cancellation was accepted but is not yet terminal — **not an
- *      error**, so it is not in this map at all;
- *   404 the job does not exist, or does not belong to this Admin;
- *   503 the feature switch is off.
- *
- * @param {number} status
- * @param {string} fallbackMessage
- * @returns {string}
- */
-export const describeAiJobError = (status, fallbackMessage) => {
-  switch (status) {
-    case 202:
-      // The cancellation of a processing job is acknowledged with 202:
-      // the request is accepted, but the cancellation is not yet
-      // terminal. It is a **success**, not a failure, so it never
-      // reaches this mapper in practice — but if it ever did, it must
-      // not be described as an error.
-      return fallbackMessage || 'The request was accepted.';
-    case 400:
-      return fallbackMessage
-        || 'The request was rejected. Check the product name, the Steam game and the operation.';
-    case 401:
-      return 'Your session has expired. Sign in again to manage AI description jobs.';
-    case 403:
-      return 'You do not have permission to manage AI description jobs.';
-    case 404:
-      return fallbackMessage
-        || 'The job could not be found. It may have expired or belong to another administrator.';
-    case 409:
-      return fallbackMessage
-        || 'You already have a description generation in progress. Cancel it before starting another.';
-    case 413:
-      return 'The request is too large to process. Shorten the product name and try again.';
-    case 422:
-      return 'The request was rejected as invalid. Check the job details and try again.';
-    case 429:
-      return 'The AI description service is busy right now. Please wait and try again.';
-    case 500:
-      return 'The server hit an unexpected problem. Please try again.';
-    case 502:
-      return 'The AI description service could not be reached. Please try again in a moment.';
-    case 503:
-      return fallbackMessage
-        || 'The AI description service is currently disabled.';
-    case 504:
-      return 'The AI description service took too long to respond. You can try again.';
-    case 0:
-      return 'Network error. Please check your backend connection.';
-    default:
-      return fallbackMessage || 'The AI description job request failed. Please try again.';
-  }
 };

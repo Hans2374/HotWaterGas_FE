@@ -10,12 +10,16 @@ import {
   AI_JOB_DRAFT_SAVE_DEBOUNCE_MS,
   AI_JOB_DRAFT_SAVE_MAX_ATTEMPTS,
   AI_JOB_DRAFT_SAVE_RETRY_DELAY_MS,
+  AI_JOB_INITIAL_CONNECT_RETRY_DELAYS_MS,
+  AI_JOB_POLL_INTERVAL_CONNECTED_MS,
   AI_JOB_POLL_INTERVAL_MS,
   AiJobContext
 } from './aiJobContextObject';
 
 import {
   AI_DRAFT_SAVE_STATES,
+  AI_JOB_CANCEL_RECONCILE_ATTEMPTS,
+  AI_JOB_CANCEL_RECONCILE_INTERVAL_MS,
   AI_JOB_STATUSES,
   applyJobNotification,
   canSaveAiJobDraft,
@@ -23,11 +27,15 @@ import {
   discardAiJob,
   editAiJobDraft,
   failAiJobCancel,
+  failAiJobDraftDiscard,
   failAiJobDraftSave,
   failAiJobFetch,
   failAiJobRetry,
   failAiJobSubmission,
   invalidateAiJobApplicability,
+  isTerminalAiJobStatus,
+  isAiJobCancellationPending,
+  resolveAiJobGenerationActionForProduct,
   selectReconciledAiJob,
   selectRestoredAiJob,
   startAiJobCancel,
@@ -45,6 +53,7 @@ import {
 
 import {
   AI_JOB_OPERATION_TYPES,
+  AI_JOB_RETRY_IDENTITY_PRESENT,
   validateAiJobRequest
 } from '../utils/aiJobRequest';
 
@@ -67,11 +76,12 @@ import { AUTH_EXPIRED_LISTENER } from '../utils/authEventBridge';
  *
  * ── What this provider owns ─────────────────────────────────────────────────
  *   * the current Admin's job state;
- *   * the SignalR connection lifecycle;
+ *   * the SignalR connection lifecycle, including the bounded retry of a
+ *     failed **initial** connection;
  *   * the initial REST restoration;
  *   * the REST reconciliation after a SignalR notification;
  *   * the REST reconciliation after a reconnect;
- *   * the 5-second polling fallback while a job is active;
+ *   * the polling safety net while a job is active;
  *   * the debounced draft auto-save;
  *   * the cleanup of every timer, event handler and connection.
  *
@@ -82,10 +92,12 @@ import { AUTH_EXPIRED_LISTENER } from '../utils/authEventBridge';
  * leave the UI permanently stale, because the polling fallback covers
  * the window in which no notification arrives.
  *
- * The polling runs whenever an active job exists **and** the hub is not
- * connected. When the hub *is* connected the notifications drive the
- * updates, and the poll is idle — but the poll is also restarted after
- * every reconnect, so a reconnect re-syncs the state.
+ * The polling runs whenever an active job exists — **including** while
+ * the hub is connected. The hub is an optimisation, not a correctness
+ * dependency: it is the *primary* update path, but it is never the
+ * *only* one. When the hub is connected the poll runs at a much slower
+ * **safety-net** interval, so a single dropped notification cannot
+ * strand the UI.
  *
  * ── The race guard ──────────────────────────────────────────────────────────
  * Four things can fetch the job concurrently: the initial restoration, a
@@ -119,6 +131,10 @@ export const AiJobProvider = ({ children }) => {
   // Whether a connection is currently being established. A second mount
   // effect (React StrictMode) must not start a second connection.
   const isConnectingRef = useRef(false);
+  // The timer for the next **initial** connection attempt. It is a ref so
+  // that the timer can be cancelled from anywhere that tears the
+  // connection down — the unmount cleanup and the auth-expired handler.
+  const connectRetryTimerRef = useRef(null);
   // The monotonic fetch id. A response whose id is not the latest is
   // discarded.
   const fetchIdRef = useRef(0);
@@ -138,6 +154,11 @@ export const AiJobProvider = ({ children }) => {
   // may be scheduled: a save that started after the delete would put
   // the draft back on the server.
   const isDiscardingRef = useRef(false);
+  // Whether a cancellation request is in flight. The guard is a
+  // **ref**, not a state field, so two clicks in the same tick are
+  // caught: the state update that would disable the control has not
+  // been applied yet when the second click arrives.
+  const isCancellingRef = useRef(false);
   // The number of auto-save attempts already made for the current
   // pending text.
   const saveAttemptRef = useRef(0);
@@ -242,6 +263,49 @@ export const AiJobProvider = ({ children }) => {
     return fetchAndApply((result) => selectReconciledAiJob(result, stateRef.current.jobId));
   }, [fetchAndApply]);
 
+  /* ── The post-cancellation reconciliation ──────────────────────────────── */
+
+  /**
+   * Keep watching a job until its cancellation is **confirmed** terminal.
+   *
+   * ── Why this exists ──────────────────────────────────────────────────────
+   * A `202 Accepted` from the cancel endpoint means the backend has only
+   * *recorded* the request: the upstream request is still in flight and
+   * the job is still `Processing`. Reporting the cancellation as
+   * complete at that point would be a false claim — the work is still
+   * running.
+   *
+   * The reconciliation therefore keeps fetching the job until the
+   * backend reports a **terminal** state. A `Cancelled` job is terminal,
+   * and so is a `Completed` or `Failed` one: a job that finished before
+   * the cancellation reached it is also terminal, and the client stops
+   * watching it too.
+   *
+   * The loop is bounded: it gives up after
+   * `AI_JOB_CANCEL_RECONCILE_ATTEMPTS` attempts, and the ordinary
+   * polling fallback covers the window after that — the job is still
+   * tracked, and the polling loop keeps it up to date.
+   *
+   * @param {string} jobId The job to watch.
+   */
+  const reconcileAfterCancel = useCallback(async (jobId) => {
+    for (let attempt = 0; attempt < AI_JOB_CANCEL_RECONCILE_ATTEMPTS; attempt++) {
+      // The administrator may have navigated away, or a new job may
+      // have started. Either way, this watch no longer applies.
+      if (stateRef.current.jobId !== jobId) return;
+
+      const job = await reconcileFromRest(jobId);
+
+      // The job reached a terminal state: the cancellation is confirmed
+      // (or the job finished on its own before the cancellation landed).
+      if (job && isTerminalAiJobStatus(job.status)) return;
+
+      await new Promise((resolve) => {
+        setTimeout(resolve, AI_JOB_CANCEL_RECONCILE_INTERVAL_MS);
+      });
+    }
+  }, [reconcileFromRest]);
+
   /* ── The initial restoration ────────────────────────────────────────────── */
 
   /**
@@ -268,6 +332,21 @@ export const AiJobProvider = ({ children }) => {
     if (saveRetryRef.current) {
       clearTimeout(saveRetryRef.current);
       saveRetryRef.current = null;
+    }
+  }, []);
+
+  /**
+   * Cancel a pending **initial connection** retry.
+   *
+   * The retry must never fire after the connection has been torn down:
+   * after an unmount there is no provider left to own it, and after an
+   * expired session the connection can no longer be authenticated, so
+   * retrying it would only produce another failure.
+   */
+  const clearConnectRetryTimer = useCallback(() => {
+    if (connectRetryTimerRef.current) {
+      clearTimeout(connectRetryTimerRef.current);
+      connectRetryTimerRef.current = null;
     }
   }, []);
 
@@ -454,43 +533,99 @@ export const AiJobProvider = ({ children }) => {
   /**
    * Request the cancellation of the current job.
    *
-   * The Generate control stays disabled until the backend confirms a
-   * terminal cancellation, because a cancel-requested processing job
-   * still holds the upstream request.
+   * ── The three rules this method enforces ───────────────────────────────
+   *   * **Immediate.** The state changes to "cancelling" before the
+   *     request is issued, so the administrator sees the change at once
+   *     rather than after a round-trip.
+   *   * **Once.** A second click while the first request is in flight is
+   *     refused. The guard is a ref, so the check is synchronous and
+   *     catches the second click in the same tick as the first.
+   *   * **Not completed.** A `202 Accepted` means the backend has only
+   *     *recorded* the request: the upstream request is still in
+   *     flight. The client therefore keeps reconciling until the job
+   *     actually reaches a terminal state, and only then is the
+   *     cancellation complete.
+   *
+   * @returns {Promise<object|null>} The cancel response, or null.
    */
   const cancelJob = useCallback(async () => {
     const jobId = stateRef.current.jobId;
     if (!jobId) return null;
+
+    // A cancellation is already in flight: the second request is
+    // refused. The ref is read and written synchronously, so two
+    // clicks in the same tick cannot both get through.
+    if (isCancellingRef.current) return null;
+
+    // A cancellation has already been requested for this job and the
+    // backend has not yet confirmed a terminal state. The request is
+    // durable on the server, so issuing it again would be a no-op at
+    // best — and it would restart the reconciliation watch for nothing.
+    // The backend is idempotent, so this is a courtesy guard, not a
+    // correctness requirement.
+    if (isAiJobCancellationPending(stateRef.current)) return null;
+
+    isCancellingRef.current = true;
 
     setJobState((prev) => startAiJobCancel(prev));
 
     try {
       const response = await cancelAiGenerationJob(jobId);
       setJobState((prev) => succeedAiJobCancel(prev, response));
+
+      // The request was accepted. The cancellation is **not** complete:
+      // a processing job is only cancel-requested, and the upstream
+      // request is still in flight. The reconciliation below keeps
+      // watching until the job actually reaches a terminal state.
+      reconcileAfterCancel(jobId);
+
       return response;
     } catch (apiError) {
       setJobState((prev) => failAiJobCancel(prev, {
         status: apiError?.status ?? 0,
         message: apiError?.message || 'Failed to request the cancellation.'
       }));
+
       return null;
+    } finally {
+      isCancellingRef.current = false;
     }
-  }, []);
+  }, [reconcileAfterCancel]);
 
   /**
    * Retry the current job.
    *
    * A retry creates a **new** job with a new id, so the tracked job id
    * is replaced.
+   *
+   * The Steam identity of the **currently selected** game is forwarded
+   * with it, so the replacement job is generated for the game the
+   * administrator has selected rather than the game the replaced job
+   * was generated for.
+   *
+   * @param {object} [source]
+   * @param {string} [source.productName] The selected Steam title.
+   * @param {number|null} [source.steamAppId] The selected Steam App ID.
    */
-  const retryJob = useCallback(async () => {
+  const retryJob = useCallback(async (source = {}) => {
     const jobId = stateRef.current.jobId;
     if (!jobId) return null;
 
     setJobState((prev) => startAiJobSubmission(prev));
 
     try {
-      const job = await retryAiGenerationJob(jobId);
+      const job = await retryAiGenerationJob(jobId, {
+        productName: source.productName,
+        steamAppId: source.steamAppId,
+        // The identity's **intent** is stated explicitly. The retry
+        // branch always means "the administrator wants a description for
+        // the game currently selected", so the intent is `'identity'` —
+        // the backend must never be asked to fall back to the replaced
+        // job's game from this branch. A malformed or partial identity
+        // is therefore **refused before dispatch** rather than being
+        // sent as the legacy null/null payload.
+        intent: AI_JOB_RETRY_IDENTITY_PRESENT
+      });
       setJobState((prev) => succeedAiJobRetry(prev, job));
       return job;
     } catch (apiError) {
@@ -501,6 +636,105 @@ export const AiJobProvider = ({ children }) => {
       return null;
     }
   }, []);
+
+  /**
+   * Start a generation through the **single** admin action.
+   *
+   * The admin UI exposes one generation control, and this is the one
+   * place that decides which operation it performs. The decision is
+   * `resolveAiJobGenerationActionForProduct`'s:
+   *
+   *   * no job at all → a fresh **create**;
+   *   * a **completed** job that belongs to **this** product → a
+   *     **retry**, which replaces the visible result and keeps the
+   *     attempt chain readable;
+   *   * a **completed** job that belongs to **another** product → a
+   *     fresh **create**, because a replacement created through the
+   *     retry endpoint would inherit the *other* product's identity;
+   *   * a **failed** or **cancelled** job → a fresh **create**, because
+   *     there is no result to replace — only an attempt to make again.
+   *
+   * The **failure** behaviour is uniform: the previous draft survives a
+   * failed generation. `startAiJobSubmission` clears only the error,
+   * and `failAiJobSubmission` / `failAiJobRetry` change nothing else,
+   * so the last good translation is still on screen and still
+   * applicable.
+   *
+   * @param {object} source
+   * @param {string} source.productName
+   * @param {number|null} source.steamAppId
+   * @param {string} [source.operationType]
+   * @param {string|null} [source.productId]
+   * @returns {Promise<object|null>} The created job, or null.
+   */
+  const generateJob = useCallback(async ({
+    productName,
+    steamAppId,
+    operationType: operation = AI_JOB_OPERATION_TYPES.Create,
+    productId: targetProductId = null
+  }) => {
+    const action = resolveAiJobGenerationActionForProduct(
+      stateRef.current,
+      targetProductId,
+      operation
+    );
+
+    // An active job, or an unconfirmed cancellation, occupies the
+    // Admin's one-active-job slot. Nothing may be started.
+    if (action === null) return null;
+
+    // A replacement of a completed result goes through the retry
+    // endpoint, which keeps the attempt chain readable.
+    if (action === 'retry') {
+      // The replacement job is generated for the Steam game the
+      // administrator currently has selected, not the one the replaced
+      // job was generated for. The identity is forwarded here so the
+      // backend does not have to guess it.
+      //
+      // The App ID and the name travel together or not at all: a
+      // half-supplied identity would be incoherent, and the backend
+      // rejects an incoherent one.
+      return retryJob({
+        productName,
+        steamAppId
+      });
+    }
+
+    const validation = validateAiJobRequest({
+      productName,
+      steamAppId,
+      operationType: operation,
+      productId: targetProductId
+    });
+
+    if (!validation.ok) {
+      setJobState((prev) => failAiJobSubmission(prev, {
+        status: 400,
+        message: validation.reason
+      }));
+      return null;
+    }
+
+    setJobState((prev) => startAiJobSubmission(prev));
+
+    try {
+      const job = await createAiGenerationJob({
+        productName,
+        steamAppId,
+        operationType: operation,
+        productId: targetProductId
+      });
+
+      setJobState((prev) => succeedAiJobSubmission(prev, job));
+      return job;
+    } catch (apiError) {
+      setJobState((prev) => failAiJobSubmission(prev, {
+        status: apiError?.status ?? 0,
+        message: apiError?.message || 'Failed to start the AI description generation.'
+      }));
+      return null;
+    }
+  }, [retryJob]);
 
   /**
    * Record the administrator's edit to the draft.
@@ -671,13 +905,60 @@ export const AiJobProvider = ({ children }) => {
   /**
    * Whether the poll should currently be running.
    *
-   * The poll runs while a job is active and the hub is not connected.
+   * The poll runs while a job is active — **regardless of whether the
+   * hub is connected**.
+   *
+   * ── Why the hub's connectivity is not part of the condition ─────────────
+   * The design principle of this module is that **REST is authoritative
+   * and SignalR is only a hint**. A notification says "something
+   * changed"; the client answers that by fetching the job through REST.
+   * The notification channel is therefore *not* allowed to be a
+   * correctness dependency.
+   *
+   * The previous condition included `!hubConnectedRef.current`, which
+   * made the poll a fallback for a **disconnected** hub only. That is a
+   * strict inversion of the principle: the client would trust the
+   * notification channel to be the source of truth precisely when it
+   * could not be relied upon to deliver anything.
+   *
+   * The concrete failure was: the hub reports `Connected`, a single
+   * notification is **lost** (a proxy drops the frame, the server
+   * restarts, or the notification is published before the client's
+   * subscription is established), and no poll is running. Nothing else
+   * triggers a REST fetch — the notification is gone, the reconnect
+   * never happens, and the job stays `Queued`/`Processing` in the UI
+   * indefinitely. The administrator has to reload the page.
+   *
+   * ── A pending cancellation keeps the poll alive ─────────────────────────
+   * A cancel-requested job is still `Processing`: the upstream request
+   * has not returned, so the job has not reached a terminal state. The
+   * poll therefore keeps running — which is exactly what lets the client
+   * notice the moment the backend confirms the cancellation and restore
+   * the correct button label.
+   *
+   * The condition is written in terms of the **job's** status, so it is
+   * true for a cancel-requested job exactly as it is for any other
+   * running one. The separate `isCancelling` flag (a request that is
+   * still in flight) is deliberately not part of the condition: the
+   * status is the authoritative fact, and it does not change until the
+   * backend has acted.
    */
   const shouldPoll = useCallback(() =>
-    !hubConnectedRef.current
-    && (stateRef.current.status === AI_JOB_STATUSES.Queued
-      || stateRef.current.status === AI_JOB_STATUSES.Processing),
+    stateRef.current.status === AI_JOB_STATUSES.Queued
+      || stateRef.current.status === AI_JOB_STATUSES.Processing,
   []);
+
+  /**
+   * The poll's current interval, in milliseconds.
+   *
+   * The hub being connected makes the poll a **safety net** rather than
+   * the only update path, so the interval is much slower then. The
+   * disconnected interval stays the fast one, because there the poll
+   * really is the only way the client learns anything.
+   */
+  const pollIntervalMs = hubConnected
+    ? AI_JOB_POLL_INTERVAL_CONNECTED_MS
+    : AI_JOB_POLL_INTERVAL_MS;
 
   /**
    * The single polling loop.
@@ -696,7 +977,7 @@ export const AiJobProvider = ({ children }) => {
       if (shouldPoll()) {
         reconcileFromRest(null);
       }
-    }, AI_JOB_POLL_INTERVAL_MS);
+    }, pollIntervalMs);
 
     pollTimerRef.current = interval;
 
@@ -706,16 +987,26 @@ export const AiJobProvider = ({ children }) => {
         pollTimerRef.current = null;
       }
     };
-  }, [hubConnected, jobState.status, shouldPoll, reconcileFromRest]);
+  }, [hubConnected, jobState.status, pollIntervalMs, shouldPoll, reconcileFromRest]);
 
   /* ── The SignalR connection ─────────────────────────────────────────────── */
 
   useEffect(() => {
     let disposed = false;
+    // The index into `AI_JOB_INITIAL_CONNECT_RETRY_DELAYS_MS`. It counts
+    // the **initial** connection's failures only, and it is local to this
+    // effect instance — so a remount starts a fresh sequence.
+    let retryIndex = 0;
 
+    /**
+     * Start the hub connection.
+     *
+     * Exactly one connection is ever live. A second mount effect (React
+     * StrictMode) must not start a second connection, and a scheduled
+     * retry must not overlap an attempt that is already in flight.
+     */
     const start = async () => {
-      // Exactly one connection, ever. A second mount effect (React
-      // StrictMode) must not start a second connection.
+      if (disposed) return;
       if (isConnectingRef.current || connectionRef.current) return;
       isConnectingRef.current = true;
 
@@ -740,24 +1031,88 @@ export const AiJobProvider = ({ children }) => {
           return;
         }
 
+        // The connection is established. The initial-connect retry
+        // sequence is over, and the **established-connection** path —
+        // `withAutomaticReconnect` — takes over from here.
+        retryIndex = 0;
+
         hubConnectedRef.current = true;
         setHubConnected(true);
       } catch {
-        // The hub is unavailable. This is **not** an error the
-        // administrator needs to see: the REST polling fallback covers
-        // the gap, and the automatic reconnect retries on the next
-        // attempt.
+        // The hub is unavailable, or the handshake failed.
+        //
+        // This is **not** an error the administrator needs to see: the
+        // REST polling fallback covers the gap.
+        //
+        // ── Why an explicit retry is needed ──────────────────────────────
+        // `withAutomaticReconnect` applies to an **established**
+        // connection that subsequently drops. A failed `start()` is not
+        // that case: there is no established connection to reconnect, so
+        // the automatic-reconnect policy never runs. Without an explicit
+        // retry the connection would stay `Disconnected` for the lifetime
+        // of the page, and the `onreconnected` reconciliation — the hook
+        // that re-syncs after missed notifications — would be
+        // unreachable.
+        //
+        // A failed attempt leaves a connection object behind, and it is
+        // released here: the next attempt builds a fresh one. A
+        // `HubConnection` cannot be restarted after a failed `start()`
+        // anyway — the library rejects a `start()` on a connection that
+        // is not in the `Disconnected` state.
+        const failed = connectionRef.current;
+        connectionRef.current = null;
         hubConnectedRef.current = false;
         setHubConnected(false);
+
+        if (failed) {
+          failed.stop().catch(() => {});
+        }
+
+        scheduleRetry();
       } finally {
         isConnectingRef.current = false;
       }
+    };
+
+    /**
+     * Schedule the next initial-connect attempt.
+     *
+     * The sequence is **bounded**: when the delays run out, the client
+     * stops trying and the REST polling fallback carries the feature on
+     * its own. A server that is down for a long time therefore costs a
+     * fixed number of attempts, not an unbounded stream of them.
+     *
+     * The timer is only scheduled while the provider is alive, and it is
+     * cancelled by the effect's cleanup — so a retry can never fire
+     * after the provider has unmounted. It is also cancelled when the
+     * session expires, because a connection that can no longer be
+     * authenticated must not be retried.
+     *
+     * @returns {boolean} True when an attempt was scheduled.
+     */
+    const scheduleRetry = () => {
+      if (disposed) return false;
+
+      const delay = AI_JOB_INITIAL_CONNECT_RETRY_DELAYS_MS[retryIndex];
+      if (delay === undefined) return false;
+
+      retryIndex += 1;
+
+      connectRetryTimerRef.current = setTimeout(() => {
+        connectRetryTimerRef.current = null;
+        start();
+      }, delay);
+
+      return true;
     };
 
     start();
 
     return () => {
       disposed = true;
+
+      // A pending retry must not fire after the unmount.
+      clearConnectRetryTimer();
 
       const connection = connectionRef.current;
       connectionRef.current = null;
@@ -769,7 +1124,7 @@ export const AiJobProvider = ({ children }) => {
         connection.stop().catch(() => {});
       }
     };
-  }, [handleNotification, handleReconnected]);
+  }, [handleNotification, handleReconnected, clearConnectRetryTimer]);
 
   /* ── The auth-expired event ─────────────────────────────────────────────── */
 
@@ -779,8 +1134,14 @@ export const AiJobProvider = ({ children }) => {
      *
      * The connection is stopped, because it can no longer be
      * authenticated, and the existing `AuthContext` logout flow runs.
+     *
+     * A pending **initial connection** retry is cancelled with it: the
+     * retry would only fail the same way, because the session it needs
+     * is gone.
      */
     const handleAuthExpired = () => {
+      clearConnectRetryTimer();
+
       const connection = connectionRef.current;
       connectionRef.current = null;
       hubConnectedRef.current = false;
@@ -795,7 +1156,7 @@ export const AiJobProvider = ({ children }) => {
     return () => {
       window.removeEventListener(AUTH_EXPIRED_LISTENER, handleAuthExpired);
     };
-  }, []);
+  }, [clearConnectRetryTimer]);
 
   /* ── The unload warning ─────────────────────────────────────────────────── */
 
@@ -838,6 +1199,7 @@ export const AiJobProvider = ({ children }) => {
     submitJob,
     cancelJob,
     retryJob,
+    generateJob,
     editDraft,
     discardDraft,
     discardDraftPermanently,
@@ -849,6 +1211,7 @@ export const AiJobProvider = ({ children }) => {
     submitJob,
     cancelJob,
     retryJob,
+    generateJob,
     editDraft,
     discardDraft,
     discardDraftPermanently,

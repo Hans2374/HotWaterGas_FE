@@ -2,7 +2,9 @@ import axiosClient from '../api/axiosClient';
 import {
   AI_JOB_ENDPOINT,
   buildAiJobRequest,
-  describeAiJobError
+  buildAiJobRetryRequest,
+  describeAiJobError,
+  validateAiJobRetryRequest
 } from '../utils/aiJobRequest';
 
 /**
@@ -233,13 +235,47 @@ export const discardAiGenerationJobDraft = async (jobId) => {
  * reactivates the old row: a terminal job must never return to an
  * active state, and its history must stay readable.
  *
+ * The body carries the **currently selected** Steam game's identity, so
+ * the replacement job is generated for the game the administrator has
+ * selected rather than the game the replaced job was generated for.
+ *
+ * The body is built **before** the request is dispatched, and a refused
+ * body is **never sent**. A partial or malformed identity must not
+ * reach the backend as the null/null legacy payload, because the
+ * backend reads that payload as "reuse the replaced job's identity" —
+ * which would silently regenerate the previous game.
+ *
  * @param {string} jobId
+ * @param {object} [request]
+ * @param {string} [request.productName]
+ * @param {number|string|null} [request.steamAppId]
+ * @param {'absent'|'identity'} [request.intent]
  * @returns {Promise<object>} The replacement job, camel-cased.
  * @throws {{ status: number, message: string }}
  */
-export const retryAiGenerationJob = async (jobId) => {
+export const retryAiGenerationJob = async (jobId, request = {}) => {
+  // The check sits here — at the only place that actually performs the
+  // HTTP call — so the fail-closed guarantee holds regardless of how a
+  // caller uses the builder's result. A caller that ignores the `ok`
+  // flag still cannot get an invalid body onto the wire.
+  const body = buildAiJobRetryRequest(request);
+  const verdict = validateAiJobRetryRequest(body);
+
+  if (!verdict.ok) {
+    throw {
+      status: 400,
+      message: verdict.reason || 'The retry request is not valid.'
+    };
+  }
+
   try {
-    const response = await axiosClient.post(`${AI_JOB_ENDPOINT}/${jobId}/retry`);
+    const response = await axiosClient.post(
+      `${AI_JOB_ENDPOINT}/${jobId}/retry`,
+      {
+        productName: body.productName,
+        steamAppId: body.steamAppId
+      }
+    );
 
     return response.data;
   } catch (error) {

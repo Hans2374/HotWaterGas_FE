@@ -7,23 +7,18 @@ import { getDevelopers } from '../../services/developerService';
 import { searchSteamGames } from '../../services/steamSearchService';
 import {
   buildAiDescriptionApplyPatch,
-  extractAiDescriptionText,
   mergeAiDescriptionRequirements
 } from '../../utils/aiDescriptionMapping';
 import {
   cancelAiDescriptionDiscardConfirmation,
   cancelAiDescriptionReplaceConfirmation,
-  cancelAiDescriptionRetryConfirmation,
   confirmAiDescriptionDiscard,
   confirmAiDescriptionReplace,
-  confirmAiDescriptionRetry,
   createAiDescriptionState,
   discardAiDescription,
   editAiDescriptionText,
   requestAiDescriptionDiscardConfirmation,
-  requestAiDescriptionReplaceConfirmation,
-  requestAiDescriptionRetryConfirmation,
-  selectAiDescriptionPlatform
+  requestAiDescriptionReplaceConfirmation
 } from '../../utils/aiDescriptionState';
 import {
   AI_JOB_OPERATION_TYPES,
@@ -32,8 +27,11 @@ import {
 import {
   canEditAiJobDraft,
   canSubmitAiJob,
-  aiJobElapsedMs,
-  isTerminalAiJobStatus
+  hasEditedAiJobDraft,
+  isAiJobDraftApplicableToProduct,
+  readAiJobProductName,
+  resolveAiJobGenerationButton,
+  shouldHideSteamSearchResults
 } from '../../utils/aiJobState';
 import { useAiJobs } from '../../hooks/useAiJobs';
 import {
@@ -42,14 +40,13 @@ import {
 } from '../../utils/steamSearchRequest';
 import {
   clearSteamSearchForNewName,
-  clearSteamSelection,
   createSteamSearchState,
   failSteamSearch,
   isStaleSteamResponse,
   resetSteamSearch,
-  selectSteamCandidate,
   startSteamSearch,
-  succeedSteamSearch
+  succeedSteamSearch,
+  toggleSteamCandidate
 } from '../../utils/steamSearchState';
 import { SteamAiDescriptionSection } from './SteamAiDescriptionSection';
 import './ProductForm.css';
@@ -343,6 +340,7 @@ export const ProductForm = ({
     progressMessage: jobProgressMessage,
     attemptCount: jobAttemptCount,
     cancelRequested: jobCancelRequested,
+    lastSuccessfulTranslation: jobLastSuccessfulTranslation,
     nextAttemptAt: jobNextAttemptAt,
     errorCode: jobErrorCode,
     errorMessage: jobErrorMessage,
@@ -355,14 +353,47 @@ export const ProductForm = ({
     isCancelling: isJobCancelling,
     isDiscardingDraft: isJobDiscardingDraft,
     discardError: jobDiscardError,
-    submitJob,
+    // The job's own identity. The context spreads the job state, so it
+    // already carries the job's `operationType` and `productId`. They are
+    // aliased here because the form has props of the same name, and the
+    // two meanings must never be confused: the **props** describe the
+    // product being edited, the **job's** describe the product the job
+    // was created for.
+    operationType: jobOperationType,
+    productId: jobProductId,
     cancelJob,
-    retryJob,
+    generateJob,
     editDraft,
     discardDraft,
     discardDraftPermanently,
     invalidateApplicability
   } = jobContext;
+
+  /**
+   * Whether the job's draft belongs to **this** product.
+   *
+   * ── Why this check exists ────────────────────────────────────────────────
+   * The `AiJobProvider` is mounted once around the admin `Outlet`, so
+   * the job context is shared across every admin page and it survives
+   * product navigation. The provider also restores the Admin's most
+   * recent job on mount — and it deliberately restores a `Completed`
+   * one, because that job may carry a persisted draft.
+   *
+   * The consequence is that the job on screen can describe a
+   * **different** product from the one the form is editing. Applying
+   * such a draft writes the other product's description — and, when the
+   * name field is blank, the other product's Steam title — into this
+   * product's form. That is a data-integrity defect.
+   *
+   * The rule itself lives in `utils/aiJobState.js` as the pure
+   * predicate `isAiJobDraftApplicableToProduct`, so it is verifiable
+   * without a DOM.
+   */
+  const jobDraftAppliesToThisProduct = isAiJobDraftApplicableToProduct(
+    { operationType: jobOperationType, productId: jobProductId },
+    productId,
+    operationType
+  );
 
   /**
    * The draft the panel shows.
@@ -371,8 +402,19 @@ export const ProductForm = ({
    * result. Before that — while the job is queued or processing — the
    * legacy translation state holds the draft, so the panel keeps
    * rendering it.
+   *
+   * ── The product scope ───────────────────────────────────────────────────
+   * A draft that belongs to a **different** product is not shown at
+   * all. It is not "shown but not applicable": it is not shown, because
+   * rendering another product's translation inside this product's form
+   * is itself the confusion the check exists to prevent.
+   *
+   * The job itself is **not** touched by this. The job keeps its
+   * identity, its status and its saved server-side draft, and the
+   * administrator can still cancel it or retry it. Only the *applicability
+   * of its result to this form* is withdrawn.
    */
-  const hasJobResult = Boolean(jobTranslation);
+  const hasJobResult = Boolean(jobTranslation) && jobDraftAppliesToThisProduct;
   const panelTranslation = hasJobResult ? jobTranslation : aiDescription.translation;
   const panelDraftText = hasJobResult ? jobEditedDraft : aiDescription.text;
 
@@ -381,11 +423,28 @@ export const ProductForm = ({
    *
    * The comparison is against the *generated* text, so an edit that
    * happens to restore the original text is not reported as an edit.
+   *
+   * ── One implementation ──────────────────────────────────────────────────
+   * The predicate is the **shared** `hasEditedAiJobDraft` from
+   * `utils/aiJobState.js`, not a second copy of it. It is the predicate
+   * that decides whether the administrator's edits are real work — the
+   * predicate behind the "replace your edited translation?"
+   * confirmation, i.e. the guard against silently destroying work. The
+   * implementation that runs in the browser therefore has to be the one
+   * the test suite exercises.
+   *
+   * The shared predicate also settles the **empty-draft** case: an empty
+   * draft is never an edit. The previous inline copy compared `''`
+   * against the generated text and therefore reported an empty draft as
+   * "edited" whenever a translation existed — which raised a spurious
+   * confirmation dialog for a draft nobody had touched.
    */
   const hasEditedDraft = hasJobResult
-    ? jobEditedDraft.trim() !== extractAiDescriptionText(jobTranslation).trim()
-    : Boolean(aiDescription.translation)
-      && aiDescription.text.trim() !== extractAiDescriptionText(aiDescription.translation).trim();
+    ? hasEditedAiJobDraft({ editedDraft: jobEditedDraft, translation: jobTranslation })
+    : hasEditedAiJobDraft({
+      editedDraft: aiDescription.text,
+      translation: aiDescription.translation
+    });
 
   /**
    * Whether the draft editor may accept input.
@@ -419,12 +478,89 @@ export const ProductForm = ({
   }) && !isJobSubmitting;
 
   /**
-   * Whether a retry may be offered.
+   * The single generation control's derived label.
    *
-   * A retry creates a **new** job, so it is offered only for a
-   * terminal job — and only when no new job can already be created.
+   * The label is derived from the **actual** translation and job
+   * lifecycle state, never from the latest job's status alone:
+   *
+   *   * no successful translation; idle → "Generate Translation";
+   *   * a successful translation exists → "Regenerate Translation";
+   *   * a generation running → "Translating...";
+   *   * a cancellation pending → "Cancelling...";
+   *   * a first generation that failed or was cancelled → "Generate
+   *     Translation" (nothing succeeded, so there is nothing to
+   *     replace);
+   *   * a regeneration that failed or was cancelled → "Regenerate
+   *     Translation" (the previous successful translation survives).
+   *
+   * The remembered `lastSuccessfulTranslation` is what makes the last
+   * two cases distinguishable from each other.
    */
-  const canRetry = isTerminalAiJobStatus(jobStatus) && canGenerate;
+  const generationButton = resolveAiJobGenerationButton({
+    status: jobStatus,
+    cancelRequested: jobCancelRequested,
+    translation: jobTranslation,
+    lastSuccessfulTranslation: jobLastSuccessfulTranslation
+  });
+
+  /**
+   * Whether the Steam search results list is hidden.
+   *
+   * The list is the only control that changes the **selected Steam
+   * game**, and the selected game is the *source* of a running
+   * generation. Changing it while a generation is in flight would be
+   * incoherent, so the list is hidden for the duration of the operation.
+   *
+   * The visibility is **derived from the actual job lifecycle state** —
+   * never from a timeout. A pending cancellation is still an active
+   * operation: the upstream request is still in flight, so the list
+   * stays hidden until the backend confirms a terminal state.
+   *
+   * A terminal state — `Completed`, `Failed` or `Cancelled` — restores
+   * the list in every case, including the two where there is no
+   * successful draft: the administrator may well want to pick a
+   * different game and try again.
+   */
+  const hideSteamResults = shouldHideSteamSearchResults({
+    status: jobStatus,
+    cancelRequested: jobCancelRequested,
+    isCancelling: isJobCancelling
+  });
+
+  /**
+   * The Steam game the **draft** was generated from.
+   *
+   * The job recorded the App ID of the game it was generated for, and
+   * that never changes afterwards. The App ID is the authoritative
+   * association: it is the one field the backend always records from the
+   * request, for every operation type.
+   *
+   * The **title** travels with the draft itself. The backend stamps the
+   * product name into the draft's own persisted payload when the
+   * generation succeeds, so the title is read from the draft rather
+   * than from the browser's transient selection — which is empty after a
+   * refresh, a navigation, or a logout and a later login.
+   *
+   * The values that depend on the *selection* are derived further down,
+   * once the Steam search state has been declared.
+   */
+  const draftSourceAppId = hasJobResult ? jobContext.steamAppId : null;
+
+  /**
+   * The product name the draft was generated for.
+   *
+   * It is read from the **draft's own payload**, so it is the name that
+   * belongs to the translated description on screen. It is never taken
+   * from the current Steam selection, so changing — or clearing — the
+   * selection cannot change which game the draft describes.
+   *
+   * A draft persisted before the name was stored carries none, and the
+   * name is then simply unknown — it is never invented.
+   */
+  const draftProductName = hasJobResult
+    ? readAiJobProductName(jobTranslation)
+    : '';
+
   // ── Steam game search state ──────────────────────────────────────────
   // The selected Steam candidate is deliberately held outside
   // `formData`, so it can never reach the product payload and can never
@@ -437,6 +573,45 @@ export const ProductForm = ({
   // Monotonic request id. A response whose id is not the latest one is
   // discarded, so a slow search can never overwrite newer results.
   const steamSearchRequestIdRef = useRef(0);
+
+  /**
+   * Whether the currently selected candidate is the draft's source game.
+   *
+   * It is derived **after** the Steam search state is declared, because
+   * it reads the current selection.
+   */
+  const draftSelectionIsSource = Boolean(
+    hasJobResult
+    && steamSearch.selected
+    && Number(steamSearch.selected.appId) === Number(draftSourceAppId)
+  );
+
+  /**
+   * The draft's source-game title, when it is known.
+   *
+   * It is the name the **draft itself** carries — the one the backend
+   * stamped into the draft's persisted payload when the generation
+   * succeeded. It therefore survives a refresh, a navigation, and a
+   * logout and a later login, and it always belongs to the translated
+   * description that is on screen.
+   *
+   * When the draft carries no name — a legacy draft persisted before
+   * the name was stored — the title is unknown and it is left blank
+   * rather than invented.
+   */
+  const draftSourceName = draftProductName;
+
+  /**
+   * Whether the current selection differs from the draft's source game.
+   *
+   * It is true only when a game is currently selected and it is not the
+   * draft's source game. The panel then says so explicitly.
+   */
+  const draftSourceDiffersFromSelection = Boolean(
+    hasJobResult
+    && steamSearch.selected
+    && !draftSelectionIsSource
+  );
 
   // ── The Steam search query ────────────────────────────────────────────
   //
@@ -689,6 +864,16 @@ export const ProductForm = ({
    * The **product name** is deliberately *not* touched: the two fields
    * are independent, and changing the search term never renames the
    * product.
+   *
+   * ── The draft survives a query change ───────────────────────────────────
+   * The draft describes the game it was generated *from*, and a change of
+   * search term does not change that. The draft therefore stays exactly
+   * where it is, with its own source-game association intact.
+   *
+   * This is the same rule the selection change follows: the selected
+   * Steam game and the generated draft are separate pieces of state, and
+   * the draft is only removed by an explicit discard, a draft
+   * invalidation, or a product switch.
    */
   const handleSteamSearchQueryChange = (value) => {
     setSteamSearchQuery(value);
@@ -703,28 +888,41 @@ export const ProductForm = ({
     // Steam selection, so it can no longer describe this product.
     aiDescriptionRequestIdRef.current += 1;
 
-    // The *settled* draft must go too, not just the pending request.
-    //
-    // A translation of the previous query describes a different game.
-    // Leaving it in place would let the administrator apply a
-    // translation of one game to a product that has been renamed to
-    // another — the exact leak the route-level product switch already
-    // prevents. So the draft is discarded here exactly as it is there.
+    // The in-flight flag is released: no request is outstanding for the
+    // old query any more.
     aiDescriptionInFlightRef.current = false;
-    setAiDescription(discardAiDescription);
 
-    // The settled job no longer describes this product either: it was
-    // generated for the previous query and the previous Steam
-    // selection. The job's identity is preserved so it can still be
-    // cancelled or retried.
-    invalidateApplicability();
+    // The settled draft is deliberately **kept**. It belongs to the game
+    // it was generated from, and that association does not change when
+    // the search term changes.
   };
 
   /**
-   * Select a Steam candidate.
+   * Select or unselect a Steam candidate.
+   *
+   * The results list is the **single** place the administrator selects
+   * and deselects a game: clicking a candidate toggles the selection, so
+   * clicking the selected candidate again clears it. There is deliberately
+   * no separate "Clear" control — two ways to clear a selection are two
+   * ways to disagree about what is selected.
    *
    * The selection is transient: it is request context for the AI
    * translation endpoint, and it is never part of the product payload.
+   *
+   * ── The draft is NOT invalidated here ────────────────────────────────────
+   * The selected Steam game and the generated draft are **separate pieces
+   * of state**. The draft describes the game it was generated *from*, and
+   * that association does not change when the administrator later points
+   * the selection at a different game.
+   *
+   * So changing — or clearing — the selection leaves the draft exactly
+   * where it is. The draft keeps its own source-game association (the
+   * job's `steamAppId` and `productName`), which is what makes it
+   * impossible for the draft to silently appear to belong to the newly
+   * selected game.
+   *
+   * Only an explicit discard, a draft invalidation, or a product switch
+   * removes a draft.
    */
   const handleSelectSteamCandidate = (candidate) => {
     if (!candidate) return;
@@ -739,23 +937,7 @@ export const ProductForm = ({
     // current draft.
     aiDescriptionRequestIdRef.current += 1;
 
-    setSteamSearch((prev) => selectSteamCandidate(prev, candidate));
-
-    // The settled job no longer describes this product: a job
-    // generated for the previously selected game does not apply to the
-    // newly selected one. The job's result is invalidated, and its
-    // identity is preserved so it can still be cancelled or retried.
-    invalidateApplicability();
-  };
-
-  /**
-   * Clear the Steam selection explicitly.
-   */
-  const handleClearSteamSelection = () => {
-    setSteamSearch((prev) => clearSteamSelection(prev));
-
-    // The job described the game that is no longer selected.
-    invalidateApplicability();
+    setSteamSearch((prev) => toggleSteamCandidate(prev, candidate));
   };
 
   const handleChange = (event) => {
@@ -866,13 +1048,26 @@ export const ProductForm = ({
   /* ── AI generation job handlers ─────────────────────────────────────── */
 
   /**
-   * Submit an asynchronous AI description generation job.
+   * Start an asynchronous AI description generation.
    *
    * This never saves anything and it never awaits the generation. It
-   * validates the request, submits the job, and returns as soon as the
+   * validates the request, starts the job, and returns as soon as the
    * backend has written the row. The job's `Queued` state, its stage and
    * its eventual result all arrive afterwards — through the REST
    * reconciliation the context performs.
+   *
+   * ── One control, three situations ────────────────────────────────────────
+   * This is the single generation entry point behind the one
+   * "Regenerate Translation" button. The context decides which
+   * operation it performs:
+   *
+   *   * no job yet → a fresh **create**;
+   *   * a **completed** job → a **retry**, which replaces the visible
+   *     result and keeps the attempt chain readable;
+   *   * a **failed** or **cancelled** job → a fresh **create**.
+   *
+   * The administrator is never asked to discard the previous
+   * translation first: the new result replaces it automatically.
    *
    * The Steam App ID is transient request context: it is sent with the
    * job request and never becomes part of the product payload.
@@ -911,7 +1106,7 @@ export const ProductForm = ({
     aiDescriptionInFlightRef.current = true;
 
     try {
-      await submitJob({
+      await generateJob({
         productName: aiProductNameContext,
         steamAppId: appId,
         operationType,
@@ -931,21 +1126,6 @@ export const ProductForm = ({
    */
   const handleCancelAiJob = async () => {
     await cancelJob();
-  };
-
-  /**
-   * Retry the current job.
-   *
-   * A retry creates a **new** job, and the context tracks the new job
-   * id. The old job's history stays readable on the server.
-   *
-   * The retry path is the one that *replaces* the visible translation:
-   * the replacement job carries no draft, so the current text and the
-   * administrator's edits disappear. When the draft holds edits, the
-   * confirmation is therefore requested first.
-   */
-  const handleRetryAiJob = async () => {
-    await retryJob();
   };
 
   /**
@@ -1056,55 +1236,37 @@ export const ProductForm = ({
   };
 
   /**
-   * Ask for confirmation before a retry replaces an edited draft.
-   *
-   * A retry replaces the visible translation just as surely as a
-   * regeneration does — the replacement job carries no draft — so the
-   * administrator's edits would be lost silently without this.
-   */
-  const handleRequestAiDescriptionRetry = () => {
-    setAiDescription(requestAiDescriptionRetryConfirmation);
-  };
-
-  /**
-   * Keep the edited translation and abandon the retry. The draft and
-   * the job are both untouched: no replacement job is created.
-   */
-  const handleCancelAiDescriptionRetry = () => {
-    setAiDescription(cancelAiDescriptionRetryConfirmation);
-  };
-
-  /**
-   * Confirm the retry. The existing retry flow proceeds unchanged: a
-   * replacement job is created and the context tracks it.
-   */
-  const handleConfirmAiDescriptionRetry = async () => {
-    setAiDescription(confirmAiDescriptionRetry);
-    await handleRetryAiJob();
-  };
-
-  /**
-   * Record the administrator's explicit platform choice.
-   *
-   * The choice is `null` until they make one. It is never derived from
-   * the returned list by the frontend.
-   */
-  const handleselectAiDescriptionPlatform = (platform) => {
-    setAiDescription((prev) => selectAiDescriptionPlatform(prev, platform));
-  };
-
-  /**
    * Apply the reviewed translation to the form fields.
    *
    * This is a deliberate action. It fills form fields only — it never
    * saves, and the product is persisted solely by the form's own save
    * action.
    *
-   * `platform` is the value the administrator explicitly chose in the
-   * review panel. It is `null` when they have not chosen one, and then
-   * the platform field is left untouched: the product form has a single
-   * platform field, and the frontend never picks one of several
-   * platforms by itself.
+   * `platform` is the platform string the panel resolved from the
+   * Steam-retrieved platform list. It is `null` when Steam stated no
+   * platform, and then the platform field is left untouched: nothing
+   * has been established that could replace it.
+   *
+   * The **product name** is filled in from the draft's own product
+   * name, but only when the Basic Information name is still blank. A
+   * name the administrator typed is never overwritten.
+   *
+   * ── The name comes from the DRAFT, not from the current selection ────────
+   * The draft is a translation of one specific Steam game, and the
+   * administrator may have pointed the selection at a different game
+   * since. Applying the draft must therefore name **the draft's own
+   * source game**, never the currently selected one — otherwise the
+   * product would be renamed to a game the translation does not
+   * describe.
+   *
+   * The draft's name is the one the backend stored inside the draft's
+   * own persisted payload, so it survives a refresh, a navigation, and a
+   * logout and a later login. The search **query** is never used: it is
+   * only the term that was typed to find the game.
+   *
+   * When the draft carries no name — a legacy draft persisted before
+   * the name was stored — the name field is simply left alone: the
+   * patch builder never invents a product name.
    */
   const handleApplyAiDescription = (platform) => {
     // The job's translation is authoritative once the job has produced
@@ -1114,9 +1276,46 @@ export const ProductForm = ({
 
     if (!translation) return;
 
+    // ── The product-scope guard ─────────────────────────────────────────
+    //
+    // This is the one place where the draft reaches the product form, so
+    // it is the one place where the product identity has to be checked.
+    //
+    // The job context is shared across every admin page, so the job on
+    // screen can describe a **different** product. Applying it would
+    // write that other product's description — and, when the name field
+    // is blank, that other product's Steam title — into this product's
+    // form.
+    //
+    // The guard applies to the **job's** draft only. The legacy local
+    // draft is cleared whenever the product changes, so it is already
+    // scoped to this form by construction.
+    //
+    // The guard is a **refusal**, not a repair: the draft is not
+    // re-targeted, and nothing is discarded. The job and its saved
+    // server-side draft are left exactly as they are.
+    if (jobTranslation && !jobDraftAppliesToThisProduct) {
+      toast.error(
+        'This translation belongs to a different product and cannot be applied here. '
+        + 'Generate a new translation for this product.'
+      );
+      return;
+    }
+
+    // The draft's own product name.
+    //
+    // It is read from the draft's persisted payload, so it is the name
+    // that belongs to the translated description being applied — never
+    // the currently selected Steam result, and never the search query.
+    const draftSteamTitle = hasJobResult
+      ? readAiJobProductName(jobTranslation)
+      : readAiJobProductName(aiDescription.translation);
+
     const patch = buildAiDescriptionApplyPatch(translation, {
       descriptionText: text,
-      platform
+      platform,
+      currentProductName: formData.name,
+      steamTitle: draftSteamTitle
     });
     if (Object.keys(patch).length === 0) {
       toast.error('There is nothing in the translation to apply.');
@@ -1128,6 +1327,10 @@ export const ProductForm = ({
 
       if (typeof patch.description === 'string') {
         next.description = patch.description;
+      }
+
+      if (typeof patch.name === 'string') {
+        next.name = patch.name;
       }
 
       if (typeof patch.platform === 'string') {
@@ -1378,7 +1581,7 @@ export const ProductForm = ({
         hasSearched={steamSearch.hasSearched}
         onSearch={handleSearchSteam}
         onSelectCandidate={handleSelectSteamCandidate}
-        onClearSelection={handleClearSteamSelection}
+        hideResults={hideSteamResults}
         isDisabled={isSubmitting}
         aiPanelProps={{
           isGenerating: isJobSubmitting,
@@ -1392,18 +1595,15 @@ export const ProductForm = ({
           onDismiss: handleDismissAiDescription,
           canApply: Boolean(panelTranslation) && panelDraftText.trim().length > 0,
           hasSteamSelection: Boolean(steamSearch.selected),
+          draftSourceAppId,
+          draftSourceName,
+          draftSourceDiffersFromSelection,
           hasEditedDraft: hasEditedDraft,
           isConfirmingReplace: aiDescription.isConfirmingReplace,
-          isConfirmingRetry: aiDescription.isConfirmingRetry,
           isConfirmingDiscard: aiDescription.isConfirmingDiscard,
-          selectedPlatform: aiDescription.chosenPlatform,
-          onPlatformSelect: handleselectAiDescriptionPlatform,
           onRequestReplace: handleRequestAiDescriptionReplace,
           onConfirmReplace: handleconfirmAiDescriptionReplace,
           onCancelReplace: handleCancelAiDescriptionReplace,
-          onRequestRetry: handleRequestAiDescriptionRetry,
-          onConfirmRetry: handleConfirmAiDescriptionRetry,
-          onCancelRetry: handleCancelAiDescriptionRetry,
           onRequestDiscard: handleRequestAiDescriptionDiscard,
           onConfirmDiscard: handleConfirmAiDescriptionDiscard,
           onCancelDiscard: handleCancelAiDescriptionDiscard,
@@ -1418,13 +1618,16 @@ export const ProductForm = ({
           jobCancelRequested: jobCancelRequested,
           jobErrorCode: jobErrorCode,
           jobErrorMessage: jobErrorMessage,
-          jobElapsedMs: aiJobElapsedMs(jobContext),
           draftSaveState: draftSaveState,
           draftSaveExhausted: draftSaveExhausted,
           onCancelJob: handleCancelAiJob,
-          onRetryJob: handleRetryAiJob,
-          canRetry: canRetry,
-          isCancelling: isJobCancelling
+          canGenerate: canGenerate,
+          isCancelling: isJobCancelling,
+          // The derived label and the lifecycle's own disabled state.
+          // The panel renders what the state module derived; it does
+          // not re-derive anything of its own.
+          generationButtonLabel: generationButton.label,
+          generationButtonDisabled: generationButton.disabled
         }}
       />
 
@@ -1445,10 +1648,6 @@ export const ProductForm = ({
               disabled={isSubmitting}
             />
             {errors.name && <span className="input-error-message">{errors.name}</span>}
-            <span className="input-hint">
-              This is the product&apos;s own name. It is not the Steam search query, and it does
-              not trigger a Steam search.
-            </span>
           </div>
 
           <div className="form-field form-field-full">

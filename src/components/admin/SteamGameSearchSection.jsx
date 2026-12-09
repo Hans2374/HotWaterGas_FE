@@ -3,7 +3,6 @@ import {
   Search,
   Loader2,
   Check,
-  X,
   AlertTriangle,
   Info,
   ImageOff
@@ -99,8 +98,9 @@ const CandidateRow = ({ candidate, isSelected, onSelect }) => {
  * @param {boolean} props.hasSearched           Whether a search has completed.
  * @param {Function} props.onSearch             Called when the button is pressed.
  * @param {Function} props.onSelect             Called with a candidate.
- * @param {Function} props.onClearSelection     Called to clear the selection.
  * @param {boolean} props.isDisabled            Whether the form is busy.
+ * @param {boolean} props.hideResults           Whether the results list must be
+ *   hidden — an AI generation is running, or a cancellation is pending.
  */
 export const SteamGameSearchSection = ({
   productName,
@@ -113,8 +113,20 @@ export const SteamGameSearchSection = ({
   hasSearched,
   onSearch,
   onSelect,
-  onClearSelection,
   isDisabled,
+  /**
+   * Whether the results list is hidden.
+   *
+   * The list is hidden while an AI generation is active: it is the only
+   * control that changes the selected Steam game, and the selected game
+   * is the *source* of a running generation. Changing it mid-generation
+   * would be incoherent.
+   *
+   * The **selected candidate panel stays visible**. The administrator
+   * must still be able to see which game is the source of the running
+   * generation — that is exactly the information they need while it runs.
+   */
+  hideResults = false,
   /**
    * Whether this panel is rendered inside the merged
    * "Steam Game Search & AI Description" card.
@@ -153,7 +165,17 @@ export const SteamGameSearchSection = ({
         </div>
       )}
 
-      {/* ── Selected candidate ──────────────────────────────────────────── */}
+      {/* ── Selected candidate ────────────────────────────────────────────
+          The panel stays visible while the results list is hidden: the
+          administrator must still be able to see which game is the
+          source of the running generation.
+
+          There is deliberately **no Clear control** here. The results
+          list is the single place the administrator selects *and*
+          deselects a game: clicking the selected result again clears
+          the selection. A second control for the same purpose would be
+          a redundant way to do one thing, and two ways to clear a
+          selection are two ways to disagree about what is selected. */}
       {selectedCandidate && (
         <div className="steam-selected">
           <Check size={15} aria-hidden="true" />
@@ -162,20 +184,15 @@ export const SteamGameSearchSection = ({
             <span className="steam-selected-name">{selectedCandidate.name}</span>
             <span className="steam-selected-appid">App ID {selectedCandidate.appId}</span>
           </div>
-          <button
-            type="button"
-            className="steam-selected-clear"
-            onClick={onClearSelection}
-            disabled={isDisabled}
-          >
-            <X size={14} aria-hidden="true" />
-            Clear
-          </button>
         </div>
       )}
 
-      {/* ── Candidates ──────────────────────────────────────────────────── */}
-      {hasCandidates && (
+      {/* ── Candidates ────────────────────────────────────────────────────
+          The list is hidden while a generation is active. The
+          "no results" and "nothing selected yet" messages belong to the
+          list, so they are hidden with it — a message about a list that
+          is not on screen would be confusing. */}
+      {hasCandidates && !hideResults && (
         <div className="steam-candidates" role="radiogroup" aria-label="Steam game candidates">
           {candidates.map((candidate) => (
             <CandidateRow
@@ -189,19 +206,10 @@ export const SteamGameSearchSection = ({
       )}
 
       {/* ── Empty state ─────────────────────────────────────────────────── */}
-      {hasSearched && !isSearching && !errorMessage && !hasCandidates && (
+      {hasSearched && !isSearching && !errorMessage && !hasCandidates && !hideResults && (
         <p className="steam-search-status">
           <Info size={14} aria-hidden="true" />
           {emptyMessage}
-        </p>
-      )}
-
-      {/* ── Nothing selected yet ────────────────────────────────────────── */}
-      {!hasSearched && !isSearching && !errorMessage && !selectedCandidate && (
-        <p className="steam-search-status">
-          <Info size={14} aria-hidden="true" />
-          A Steam game selection is required before generating a Vietnamese description. The
-          translation is made from the Steam store description, so select a candidate first.
         </p>
       )}
     </>
@@ -212,11 +220,11 @@ export const SteamGameSearchSection = ({
       <div className="steam-search-embedded">
         {/* ── Controls ─────────────────────────────────────────────────────── */}
         <div className="steam-search-controls">
-          <span className="steam-search-query">
-            {trimmedName
-              ? `Searching for "${trimmedName}"`
-              : 'Enter a product name to search Steam.'}
-          </span>
+          {trimmedName && (
+            <span className="steam-search-query">
+              {`Searching for "${trimmedName}"`}
+            </span>
+          )}
         </div>
 
         {body}
@@ -232,8 +240,7 @@ export const SteamGameSearchSection = ({
           Steam Game Search
         </h3>
         <span className="steam-search-hint">
-          Search Steam to select the game whose store description and metadata will be used for
-          translation. Nothing is saved with the product.
+          Search Steam to select the game whose store description will be translated.
         </span>
       </div>
 
@@ -253,11 +260,11 @@ export const SteamGameSearchSection = ({
           {isSearching ? 'Searching...' : 'Search Steam'}
         </button>
 
-        <span className="steam-search-query">
-          {trimmedName
-            ? `Searching for "${trimmedName}"`
-            : 'Enter a product name to search Steam.'}
-        </span>
+        {trimmedName && (
+          <span className="steam-search-query">
+            {`Searching for "${trimmedName}"`}
+          </span>
+        )}
       </div>
 
       {body}

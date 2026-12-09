@@ -170,6 +170,82 @@ export const selectSteamCandidate = (state, candidate) => ({
 });
 
 /**
+ * A candidate was clicked.
+ *
+ * ── The toggle rule ─────────────────────────────────────────────────────────
+ * Clicking a candidate **toggles** the selection:
+ *
+ *   * clicking an **unselected** candidate selects it;
+ *   * clicking the **already selected** candidate clears the selection;
+ *   * clicking a **different** candidate moves the selection to it.
+ *
+ * The selection is therefore toggled rather than duplicated: the results
+ * list is the single place the administrator selects *and* deselects a
+ * game, so the two actions must be the same gesture. A separate "Clear"
+ * control for the same purpose would be a second, redundant way to do one
+ * thing — and two ways to clear a selection are two ways to disagree
+ * about what is selected.
+ *
+ * ── The App ID is never inferred ────────────────────────────────────────────
+ * The selection carries the candidate's **own** App ID. Nothing is
+ * derived from the search query, and a candidate without a usable App ID
+ * can never become the selection — the same rule the response
+ * normalisation applies when the candidate list is built.
+ *
+ * @param {object} state
+ * @param {{ appId: number, name: string }} candidate
+ * @returns {object} The next state.
+ */
+export const toggleSteamCandidate = (state, candidate) => {
+  const appId = Number(candidate?.appId);
+
+  // A candidate without a usable App ID can never be sent to the
+  // translation endpoint, so it cannot become the selection.
+  if (!Number.isInteger(appId) || appId < 1) {
+    return state;
+  }
+
+  const alreadySelected = Number(state?.selected?.appId) === appId;
+
+  if (alreadySelected) {
+    // The same candidate clicked again: the selection is cleared. The
+    // candidates stay on screen, so the administrator can pick again
+    // without searching again.
+    return { ...state, selected: null };
+  }
+
+  return {
+    ...state,
+    selected: {
+      appId,
+      name: String(candidate?.name ?? '')
+    }
+  };
+};
+
+/**
+ * Whether a candidate is the currently selected one.
+ *
+ * The comparison is on the **App ID**, not on the name: two candidates
+ * can share a title (a demo and its full game, say), and the App ID is
+ * the only thing that identifies the Steam store app.
+ *
+ * @param {object} state
+ * @param {{ appId: number }} candidate
+ * @returns {boolean}
+ */
+export const isSteamCandidateSelected = (state, candidate) => {
+  const selectedAppId = Number(state?.selected?.appId);
+  const candidateAppId = Number(candidate?.appId);
+
+  if (!Number.isInteger(selectedAppId) || !Number.isInteger(candidateAppId)) {
+    return false;
+  }
+
+  return selectedAppId === candidateAppId;
+};
+
+/**
  * The selection was cleared explicitly.
  *
  * The candidates stay on screen, so the administrator can pick again

@@ -6,6 +6,12 @@
 
 /* ── The card ───────────────────────────────────── */
 
+/* The card's own rhythm.
+   16px is the unit the admin form already uses between its fields (see
+   `.form-grid`), so the card reads as one group rather than as a stack of
+   loose pieces. It is tighter than the form's outer 20px section spacing
+   because this card is dense by nature: a search field, a results list
+   and a generation control all live inside it. */
 .steam-ai-card {
   display: flex;
   flex-direction: column;
@@ -18,6 +24,20 @@
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+
+/* The title's own bottom margin.
+   The heading rule (`.form-card-title`) carries a 16px bottom margin, and
+   it is declared *after* this file in the cascade, so a plain
+   `.steam-ai-title` rule would never win against it. The card's heading
+   therefore states its own margin, with enough specificity to be the one
+   that applies.
+
+   The heading draws its own divider rule, so the margin beneath it only
+   has to keep the next element clear of that rule. 4px does that; the
+   card's own 16px gap then provides the separation. */
+.steam-ai-card .steam-ai-title {
+  margin: 0 0 4px;
 }
 
 .steam-ai-title {
@@ -50,12 +70,26 @@
 }
 
 /* The input reserves room for the button on its right, so the text can
-   never run underneath the icon. */
+   never run underneath the icon. It is an editable text field, so it
+   shows the text cursor. */
 .steam-search-input {
   padding-right: 40px;
+  cursor: text;
 }
 
+/* The wrapper's `is-disabled` class mirrors the *field's* own state, so
+   the dimming below is applied only when the field really is disabled.
+   The cursor is deliberately NOT set here: the field's real disabled
+   state is expressed by the `:disabled` pseudo-class below, which
+   cannot drift from the element's actual state. */
 .steam-search-input-wrap.is-disabled .steam-search-input {
+  opacity: 0.55;
+}
+
+/* A genuinely disabled field is dimmed and shows the prohibited
+   cursor. The pseudo-class is the authoritative signal — it describes
+   the element itself, not a wrapper's bookkeeping. */
+.steam-search-input:disabled {
   opacity: 0.55;
   cursor: not-allowed;
 }
@@ -99,22 +133,28 @@
 /* ── The embedded panels ─────────────────────────── */
 
 /* Each panel keeps its own spacing, but it no longer draws a second
-   card border inside the merged card. */
+   card border inside the merged card. The single card boundary is the
+   only boundary, and whitespace separates the panels.
+
+   The panels carry no padding of their own. Their separation is the
+   card's own gap, and adding padding on top of it is what produced the
+   large void between the search field and the generation button: the gap
+   was being paid twice — once by the card and once by the panel — and
+   the empty results row paid it a third time. */
 .steam-search-embedded,
 .ai-draft-embedded {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  padding-top: 0;
 }
 
-.steam-search-embedded {
-  padding-top: 4px;
-  border-top: 1px solid var(--cat-border-surface, rgba(255, 255, 255, 0.13));
-}
-
-.ai-draft-embedded {
-  padding-top: 12px;
-  border-top: 1px solid var(--cat-border-surface, rgba(255, 255, 255, 0.13));
+/* The Steam panel's controls row holds the "Searching for ..." note and
+   nothing else, and it is empty until the administrator has typed a
+   query. An empty row must not reserve any height, so it is collapsed
+   when it has no content. */
+.steam-search-embedded .steam-search-controls:empty {
+  display: none;
 }
 
 /* ── Responsive ──────────────────────────────────── */
