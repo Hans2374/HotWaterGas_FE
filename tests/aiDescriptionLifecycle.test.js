@@ -9,11 +9,14 @@ import {
   editAiDescriptionText,
   installAiDescriptionTranslation,
   isStaleAiDescriptionResponse,
-  requestAiDescriptionReplaceConfirmation,
-  selectAiDescriptionPlatform
+  requestAiDescriptionReplaceConfirmation
 } from '../src/utils/aiDescriptionState.js';
 
-import { buildAiDescriptionApplyPatch } from '../src/utils/aiDescriptionMapping.js';
+import {
+  buildAiDescriptionApplyPatch,
+  extractAiDescriptionPlatformValues,
+  joinAiDescriptionPlatformValues
+} from '../src/utils/aiDescriptionMapping.js';
 
 /**
  * Offline tests for the AI description draft lifecycle.
@@ -26,14 +29,19 @@ import { buildAiDescriptionApplyPatch } from '../src/utils/aiDescriptionMapping.
  * network.
  *
  * ── What moved where ────────────────────────────────────────────────────────
- * The **draft** transitions stay here: the platform choice, the edited
- * text, the replacement confirmation and the discard.
+ * The **draft** transitions stay here: the edited text, the replacement
+ * confirmation and the discard.
  *
  * The **request** transitions — the submission, its success and its
  * failure — moved to `utils/aiJobState.js`, because the generation is
  * now asynchronous and the request transitions belong to the job's
  * lifecycle rather than to a one-shot translation. They are covered by
  * `tests/aiJobState.test.js`.
+ *
+ * ── The platform is resolved, not chosen ───────────────────────────────────
+ * There is no longer a platform choice in the draft state. Steam is the
+ * source of platform information, so the retrieved list is authoritative
+ * and is joined automatically when the result is applied.
  */
 
 /** A minimal translation fixture. */
@@ -55,7 +63,8 @@ test('the initial state is empty', () => {
   assert.equal(state.translation, null, 'no translation');
   assert.equal(state.text, '', 'no text');
   assert.equal(state.isConfirmingReplace, false, 'no confirmation pending');
-  assert.equal(state.chosenPlatform, null, 'no platform has been chosen');
+  assert.ok(!('chosenPlatform' in state),
+    'there is no platform choice to record — Steam is the source of platform information');
 });
 
 /* ── Installing a result ─────────────────────────────────────────────── */
@@ -72,14 +81,17 @@ test('an installed translation stores the translation and its text', () => {
   assert.equal(state.isConfirmingReplace, false, 'no confirmation is pending');
 });
 
-test('a new translation resets the platform choice', () => {
-  // The previous choice referred to the previous result's platform list,
-  // so carrying it over would apply a stale decision.
-  let state = selectAiDescriptionPlatform(createAiDescriptionState(), 'Windows');
-  state = installAiDescriptionTranslation(state, translation, translation.description.text);
+test('a new translation carries no platform decision', () => {
+  // There is no platform choice to carry over: the platform is always
+  // resolved from the Steam-retrieved list of the current result.
+  const state = installAiDescriptionTranslation(
+    createAiDescriptionState(),
+    translation,
+    translation.description.text
+  );
 
-  assert.equal(state.chosenPlatform, null,
-    'the platform choice does not survive a new translation');
+  assert.ok(!('chosenPlatform' in state),
+    'the draft state records no platform decision');
 });
 
 /* ── Editing a draft ──────────────────────────────────────────────────── */
@@ -127,15 +139,16 @@ test('declining the replacement keeps the edited draft', () => {
   assert.equal(state.translation, translation, 'the translation survives');
 });
 
-test('confirming the replacement clears the platform choice', () => {
-  let state = installAiDescriptionTranslation(createAiDescriptionState(), translation, translation.description.text);
-  state = selectAiDescriptionPlatform(state, 'Windows');
-  state = requestAiDescriptionReplaceConfirmation(state);
-  state = confirmAiDescriptionReplace(state);
+test('confirming the replacement leaves no platform decision behind', () => {
+  const state = confirmAiDescriptionReplace(
+    requestAiDescriptionReplaceConfirmation(
+      installAiDescriptionTranslation(createAiDescriptionState(), translation, translation.description.text)
+    )
+  );
 
   assert.equal(state.isConfirmingReplace, false, 'the confirmation is dismissed');
-  assert.equal(state.chosenPlatform, null,
-    'the platform choice is reset because the new result has a new list');
+  assert.ok(!('chosenPlatform' in state),
+    'no platform decision is carried into the replacement');
 });
 
 /* ── A failed regeneration preserves the draft ────────────────────────── */
@@ -166,12 +179,11 @@ test('a failed request never clears the draft', () => {
 test('discarding clears the draft and its edits', () => {
   let state = installAiDescriptionTranslation(createAiDescriptionState(), translation, translation.description.text);
   state = editAiDescriptionText(state, 'Bản dịch đã sửa.');
-  state = selectAiDescriptionPlatform(state, 'Windows');
   state = discardAiDescription(state);
 
   assert.equal(state.translation, null, 'the draft is gone');
   assert.equal(state.text, '', 'the text is gone');
-  assert.equal(state.chosenPlatform, null, 'the platform choice is gone');
+  assert.ok(!('chosenPlatform' in state), 'no platform decision is left behind');
 });
 
 test('discarding leaves the product form untouched', () => {
@@ -251,42 +263,53 @@ test('a different product clears the translation and the selection', () => {
   // another's form session.
   let state = installAiDescriptionTranslation(createAiDescriptionState(), translation, translation.description.text);
   state = editAiDescriptionText(state, 'Bản dịch đã sửa.');
-  state = selectAiDescriptionPlatform(state, 'Windows');
   state = discardAiDescription(state);
 
   assert.equal(state.translation, null, "one product's translation cannot leak into another");
   assert.equal(state.text, '', 'the text is cleared');
-  assert.equal(state.chosenPlatform, null, 'the platform choice is cleared');
+  assert.ok(!('chosenPlatform' in state), 'no platform decision is cleared');
   assert.ok(!('error' in state),
     'the draft state carries no error at all — the error belongs to the job lifecycle');
 });
 
-/* ── The platform decision ─────────────────────────────────────────────── */
+/* ── The platform is resolved, not chosen ─────────────────────────────────── */
 
-test('no platform is chosen until the administrator chooses one', () => {
+test('the platform is resolved from the Steam-retrieved list', () => {
   const state = installAiDescriptionTranslation(createAiDescriptionState(), translation, translation.description.text);
 
-  assert.equal(state.chosenPlatform, null, 'no platform is chosen by default');
+  // Steam is the source of platform information: the retrieved list is
+  // authoritative and is joined automatically. There is no decision to
+  // record and no state to keep.
+  const platform = joinAiDescriptionPlatformValues(
+    extractAiDescriptionPlatformValues(state.translation)
+  );
+
+  assert.equal(platform, 'Windows, macOS, Linux',
+    'every retrieved platform is persisted, joined with the form separator');
 });
 
-test('the administrator chooses the platform explicitly', () => {
-  let state = installAiDescriptionTranslation(createAiDescriptionState(), translation, translation.description.text);
-  state = selectAiDescriptionPlatform(state, 'Windows');
+test('no platform is persisted when Steam states none', () => {
+  const withoutPlatforms = {
+    ...translation,
+    platforms: { values: [] }
+  };
+  const state = installAiDescriptionTranslation(
+    createAiDescriptionState(),
+    withoutPlatforms,
+    withoutPlatforms.description.text
+  );
 
-  assert.equal(state.chosenPlatform, 'Windows', 'the choice is recorded');
-});
-
-test('a multi-platform result is never reduced to one without a choice', () => {
-  const state = installAiDescriptionTranslation(createAiDescriptionState(), translation, translation.description.text);
-
-  // No choice: the platform field is left exactly as it was.
+  // Nothing has been established that could replace the form's platform
+  // field, so the field is left exactly as it was.
   const patch = buildAiDescriptionApplyPatch(state.translation, {
     descriptionText: state.text,
-    platform: state.chosenPlatform
+    platform: joinAiDescriptionPlatformValues(
+      extractAiDescriptionPlatformValues(state.translation)
+    )
   });
 
   assert.equal(patch.platform, undefined,
-    'the platform field is left untouched without an explicit choice');
+    'the platform field is left untouched without a Steam platform');
 });
 
 /* ── Applying ──────────────────────────────────────────────────────────── */
@@ -294,15 +317,17 @@ test('a multi-platform result is never reduced to one without a choice', () => {
 test('applying writes only the accepted fields', () => {
   let state = installAiDescriptionTranslation(createAiDescriptionState(), translation, translation.description.text);
   state = editAiDescriptionText(state, 'Bản dịch đã sửa.');
-  state = selectAiDescriptionPlatform(state, 'Windows');
 
   const patch = buildAiDescriptionApplyPatch(state.translation, {
     descriptionText: state.text,
-    platform: state.chosenPlatform
+    platform: joinAiDescriptionPlatformValues(
+      extractAiDescriptionPlatformValues(state.translation)
+    )
   });
 
   assert.equal(patch.description, 'Bản dịch đã sửa.', 'the edited description is applied');
-  assert.equal(patch.platform, 'Windows', 'the chosen platform is applied');
+  assert.equal(patch.platform, 'Windows, macOS, Linux',
+    'the Steam-derived platforms are applied, joined with the form separator');
   assert.equal(patch.releaseDate, '2024-01-15', 'the release date is applied');
   assert.equal(patch.minimum.os, 'Windows 10', 'the minimum requirement is applied');
   assert.equal(patch.recommended, undefined, 'the empty recommended tier is not applied');

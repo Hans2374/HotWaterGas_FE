@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+﻿import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -8,11 +8,15 @@ import {
   AI_JOB_ENDPOINT,
   AI_JOB_MAX_PRODUCT_NAME_LENGTH,
   AI_JOB_OPERATION_TYPES,
+  AI_JOB_RETRY_IDENTITY_ABSENT,
+  AI_JOB_RETRY_IDENTITY_PRESENT,
   buildAiJobRequest,
+  buildAiJobRetryRequest,
   describeAiJobError,
   isValidAiJobOperationType,
   normalizeAiJobProductId,
-  validateAiJobRequest
+  validateAiJobRequest,
+  validateAiJobRetryRequest
 } from '../src/utils/aiJobRequest.js';
 
 import {
@@ -41,11 +45,11 @@ const readSource = (...segments) => {
   return readFileSync(join(here, '..', ...segments), 'utf8');
 };
 
-/* ── The endpoint ─────────────────────────────────────────────────────── */
+/* â”€â”€ The endpoint â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
 
 test('the endpoint is the .NET admin route', () => {
   assert.equal(AI_JOB_ENDPOINT, '/api/admin/ai-generation-jobs',
-    'React calls the .NET backend only — never Steam and never Python');
+    'React calls the .NET backend only â€” never Steam and never Python');
 });
 
 test('the service module never contacts Python, Steam or Ollama directly', () => {
@@ -64,7 +68,7 @@ test('the service module never references the retired synchronous route', () => 
     'the retired synchronous translation route is never called');
 });
 
-/* ── The request shape ────────────────────────────────────────────────── */
+/* â”€â”€ The request shape â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
 
 test('a create request carries the name, the App ID and the operation type', () => {
   const body = buildAiJobRequest({
@@ -134,7 +138,7 @@ test('the product id is normalized to a GUID or to null', () => {
   assert.equal(normalizeAiJobProductId(true), null, 'a boolean is rejected');
 });
 
-/* ── The Steam App ID ─────────────────────────────────────────────────── */
+/* â”€â”€ The Steam App ID â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
 
 test('the App ID is validated as a positive integer in range', () => {
   assert.equal(normalizeAiDescriptionSteamAppId(620), 620, 'a valid App ID');
@@ -187,7 +191,7 @@ test('no selected candidate sends a null App ID', () => {
   assert.equal(body.steamAppId, null, 'no App ID is sent when nothing is selected');
 });
 
-/* ── Validation ───────────────────────────────────────────────────────── */
+/* â”€â”€ Validation â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
 
 test('a create without a product name is rejected', () => {
   const result = validateAiJobRequest({
@@ -287,7 +291,200 @@ test('a valid create request is accepted', () => {
   assert.equal(result.reason, '', 'no reason is given');
 });
 
-/* ── Error classification ─────────────────────────────────────────────── */
+/* â”€â”€ The retry request builder â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
+
+test('the retry request carries the selected Steam game', () => {
+  const body = buildAiJobRetryRequest({
+    productName: 'Nebula Drift',
+    steamAppId: 730,
+    intent: AI_JOB_RETRY_IDENTITY_PRESENT
+  });
+
+  assert.equal(body.ok, true, 'a complete pair is accepted');
+  assert.equal(body.productName, 'Nebula Drift', 'the selected title is carried');
+  assert.equal(body.steamAppId, 730, 'the selected App ID is carried');
+});
+
+test('the retry request refuses a half-supplied identity', () => {
+  const withoutName = buildAiJobRetryRequest({
+    productName: '   ',
+    steamAppId: 730,
+    intent: AI_JOB_RETRY_IDENTITY_PRESENT
+  });
+
+  assert.equal(withoutName.ok, false, 'an App ID with a blank name is refused');
+  assert.ok(withoutName.reason.length > 0, 'the refusal carries a reason');
+
+  const withoutAppId = buildAiJobRetryRequest({
+    productName: 'Nebula Drift',
+    steamAppId: null,
+    intent: AI_JOB_RETRY_IDENTITY_PRESENT
+  });
+
+  assert.equal(withoutAppId.ok, false, 'a name with no App ID is refused');
+});
+
+test('the retry request refuses an unusable Steam App ID instead of treating it as absent', () => {
+  for (const steamAppId of ['abc', 0, -5, 1.5, null, undefined, '']) {
+    const body = buildAiJobRetryRequest({
+      productName: 'Nebula Drift',
+      steamAppId,
+      intent: AI_JOB_RETRY_IDENTITY_PRESENT
+    });
+
+    assert.equal(body.ok, false, `an unusable App ID (${String(steamAppId)}) is refused`);
+    assert.notDeepEqual(
+      { ok: body.ok, productName: body.productName, steamAppId: body.steamAppId },
+      { ok: true, productName: null, steamAppId: null },
+      'the refusal is not the legacy null/null payload'
+    );
+  }
+});
+
+test('the retry request with no identity sends the legacy payload only when absence is explicit', () => {
+  const absent = buildAiJobRetryRequest({ intent: AI_JOB_RETRY_IDENTITY_ABSENT });
+
+  assert.equal(absent.ok, true, 'an explicitly absent identity is accepted');
+  assert.equal(absent.productName, null, 'the legacy payload carries no name');
+  assert.equal(absent.steamAppId, null, 'the legacy payload carries no App ID');
+
+  // The **same** field values behave differently depending on the
+  // stated intent. This is the whole point of the explicit intent.
+  const identity = buildAiJobRetryRequest({ intent: AI_JOB_RETRY_IDENTITY_PRESENT });
+
+  assert.equal(identity.ok, false,
+    'an identity intent with nothing supplied is refused');
+});
+
+test('the retry request refuses an unknown intent', () => {
+  const body = buildAiJobRetryRequest({
+    productName: 'Nebula Drift',
+    steamAppId: 730,
+    intent: 'something-else'
+  });
+
+  assert.equal(body.ok, false, 'an unknown intent is refused');
+  assert.notDeepEqual(
+    { ok: body.ok, productName: body.productName, steamAppId: body.steamAppId },
+    { ok: true, productName: null, steamAppId: null },
+    'the refusal is not the legacy null/null payload'
+  );
+});
+
+test('the retry request refuses a supplied identity combined with absent intent', () => {
+  // The contradictory request: the caller says "no identity" while
+  // supplying one. It must never become the legacy payload.
+  const body = buildAiJobRetryRequest({
+    productName: 'Nebula Drift',
+    steamAppId: 730,
+    intent: AI_JOB_RETRY_IDENTITY_ABSENT
+  });
+
+  assert.equal(body.ok, false, 'the contradictory request is refused');
+});
+
+test('the retry request uses the same App ID range rule as the create request', () => {
+  const outOfRange = AI_DESCRIPTION_MAX_STEAM_APP_ID + 1;
+
+  const create = buildAiJobRequest({
+    productName: 'Nebula Drift',
+    steamAppId: outOfRange,
+    operationType: 'Create'
+  });
+  const retry = buildAiJobRetryRequest({
+    productName: 'Nebula Drift',
+    steamAppId: outOfRange,
+    intent: AI_JOB_RETRY_IDENTITY_PRESENT
+  });
+
+  assert.equal(create.steamAppId, null, 'the create path normalizes it away');
+  assert.equal(retry.ok, false, 'the retry path refuses it');
+});
+
+test('the retry request never sends an empty string as a name', () => {
+  const shapes = [
+    { productName: '', steamAppId: 730, intent: AI_JOB_RETRY_IDENTITY_PRESENT },
+    { productName: '   ', steamAppId: 730, intent: AI_JOB_RETRY_IDENTITY_PRESENT },
+    { productName: 'Nebula Drift', steamAppId: 730, intent: AI_JOB_RETRY_IDENTITY_PRESENT },
+    { productName: '', steamAppId: null, intent: AI_JOB_RETRY_IDENTITY_PRESENT },
+    { productName: '', steamAppId: null, intent: AI_JOB_RETRY_IDENTITY_ABSENT }
+  ];
+
+  for (const shape of shapes) {
+    const body = buildAiJobRetryRequest(shape);
+
+    assert.ok(
+      body.productName === null
+      || body.productName === undefined
+      || (typeof body.productName === 'string' && body.productName.trim() !== ''),
+      'the name is either absent or a non-blank string'
+    );
+  }
+});
+
+test('the retry request never falls back to the legacy payload for an invalid identity', () => {
+  // The regression guard for the fail-closed rule.
+  const invalid = [
+    { productName: 'Nebula Drift', steamAppId: null, intent: AI_JOB_RETRY_IDENTITY_PRESENT },
+    { productName: '', steamAppId: 730, intent: AI_JOB_RETRY_IDENTITY_PRESENT },
+    { productName: '   ', steamAppId: 730, intent: AI_JOB_RETRY_IDENTITY_PRESENT },
+    { productName: 'Nebula Drift', steamAppId: 'abc', intent: AI_JOB_RETRY_IDENTITY_PRESENT },
+    { productName: 'Nebula Drift', steamAppId: 0, intent: AI_JOB_RETRY_IDENTITY_PRESENT },
+    { productName: 'Nebula Drift', steamAppId: 730, intent: 'unknown-intent' },
+    { productName: 'Nebula Drift', steamAppId: 730, intent: AI_JOB_RETRY_IDENTITY_ABSENT }
+  ];
+
+  for (const shape of invalid) {
+    const body = buildAiJobRetryRequest(shape);
+
+    assert.equal(body.ok, false, `the invalid shape is refused: ${JSON.stringify(shape)}`);
+    assert.notDeepEqual(
+      { ok: body.ok, productName: body.productName, steamAppId: body.steamAppId },
+      { ok: true, productName: null, steamAppId: null },
+      'the refusal is not the legacy null/null payload'
+    );
+  }
+});
+
+test('the retry request validator refuses an incomplete body', () => {
+  assert.equal(
+    validateAiJobRetryRequest({ ok: true, productName: 'Nebula Drift', steamAppId: null }).ok,
+    false,
+    'a name with no App ID is refused'
+  );
+  assert.equal(
+    validateAiJobRetryRequest({ ok: true, productName: null, steamAppId: 730 }).ok,
+    false,
+    'an App ID with no name is refused'
+  );
+  assert.equal(
+    validateAiJobRetryRequest({ ok: true, productName: null, steamAppId: null }).ok,
+    true,
+    'the legacy payload is legal'
+  );
+  assert.equal(
+    validateAiJobRetryRequest({ ok: false, reason: 'nope' }).ok,
+    false,
+    'a refused builder result stays refused'
+  );
+  assert.equal(
+    validateAiJobRetryRequest({}).ok,
+    false,
+    'a body that was never built is refused'
+  );
+  assert.equal(
+    validateAiJobRetryRequest({ ok: true, productName: 'Nebula Drift', steamAppId: 'abc' }).ok,
+    false,
+    'an invalid App ID is refused'
+  );
+  assert.equal(
+    validateAiJobRetryRequest({ ok: true, productName: '  ', steamAppId: 730 }).ok,
+    false,
+    'a blank name is refused'
+  );
+});
+
+/* â”€â”€ Error classification â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
 
 test('the HTTP statuses map onto actionable messages', () => {
   assert.match(describeAiJobError(400, ''), /rejected/i, '400 is an invalid request');

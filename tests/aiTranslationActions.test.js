@@ -21,11 +21,8 @@ import {
 
 import {
   cancelAiDescriptionDiscardConfirmation,
-  cancelAiDescriptionRetryConfirmation,
-  confirmAiDescriptionRetry,
   createAiDescriptionState,
-  requestAiDescriptionDiscardConfirmation,
-  requestAiDescriptionRetryConfirmation
+  requestAiDescriptionDiscardConfirmation
 } from '../src/utils/aiDescriptionState.js';
 
 /**
@@ -77,16 +74,10 @@ const render = (props = {}) =>
       hasSteamSelection: false,
       hasEditedDraft: false,
       isConfirmingReplace: false,
-      isConfirmingRetry: false,
       isConfirmingDiscard: false,
-      selectedPlatform: null,
-      onPlatformSelect: () => {},
       onRequestReplace: () => {},
       onConfirmReplace: () => {},
       onCancelReplace: () => {},
-      onRequestRetry: () => {},
-      onConfirmRetry: () => {},
-      onCancelRetry: () => {},
       onRequestDiscard: () => {},
       onConfirmDiscard: () => {},
       onCancelDiscard: () => {},
@@ -151,43 +142,55 @@ after(async () => {
   if (viteServer) await viteServer.close();
 });
 
-/* ── 1. The retry confirmation ─────────────────────────────────────────── */
+/* ── 1. The single generation control ───────────────────────────────────── */
 
-test('a retry with an edited draft requires a confirmation', () => {
-  const state = requestAiDescriptionRetryConfirmation(createAiDescriptionState());
+test('the panel asks for the replace confirmation when the draft is edited', () => {
+  const html = render({
+    translation,
+    draftText: 'Bản dịch đã sửa.',
+    hasEditedDraft: true,
+    isConfirmingReplace: true,
+    jobStatus: AI_JOB_STATUSES.Completed,
+    canGenerate: true
+  });
 
-  assert.equal(state.isConfirmingRetry, true, 'the retry confirmation is pending');
-  assert.equal(state.isConfirmingReplace, false,
-    'the retry confirmation is a distinct confirmation, not the regenerate one');
+  assert.match(html, /Replace your edited translation\?/,
+    'the confirmation is shown');
+  assert.match(html, /your edits are lost/i,
+    'the confirmation says what is at stake');
+  assert.match(html, /Keep My Edit/, 'the edit can be kept');
 });
 
-test('the retry confirmation leaves the draft untouched', () => {
-  let state = createAiDescriptionState();
-  state = { ...state, translation, text: 'Bản dịch đã sửa.' };
-  state = requestAiDescriptionRetryConfirmation(state);
+test('the replace confirmation is not shown before it is requested', () => {
+  const html = render({
+    translation,
+    draftText: 'Bản dịch đã sửa.',
+    hasEditedDraft: true,
+    isConfirmingReplace: false,
+    jobStatus: AI_JOB_STATUSES.Completed,
+    canGenerate: true
+  });
 
-  assert.equal(state.text, 'Bản dịch đã sửa.',
-    'the edited text is untouched while the confirmation is pending');
-  assert.equal(state.translation, translation, 'the translation survives');
+  assert.ok(!/Replace your edited translation\?/.test(html),
+    'the confirmation is not shown until it is asked for');
 });
 
-test('cancelling the retry confirmation preserves the existing draft', () => {
-  let state = createAiDescriptionState();
-  state = { ...state, translation, text: 'Bản dịch đã sửa.' };
-  state = requestAiDescriptionRetryConfirmation(state);
-  state = cancelAiDescriptionRetryConfirmation(state);
+test('the panel wires the generation click to the replace confirmation', () => {
+  const source = readSource('src', 'components', 'admin', 'AiDescriptionDraftSection.jsx');
 
-  assert.equal(state.isConfirmingRetry, false, 'the confirmation is dismissed');
-  assert.equal(state.text, 'Bản dịch đã sửa.', 'the edit survives');
-  assert.equal(state.translation, translation, 'the translation survives');
+  assert.ok(source.includes('handleRegenerateClick'), 'the generation has its own handler');
+  assert.ok(source.includes('onRequestReplace'), 'the generation asks for the confirmation');
 });
 
-test('confirming the retry dismisses the confirmation', () => {
-  let state = requestAiDescriptionRetryConfirmation(createAiDescriptionState());
-  state = confirmAiDescriptionRetry(state);
+test('the separate retry confirmation is gone', () => {
+  const source = readSource('src', 'utils', 'aiDescriptionState.js');
 
-  assert.equal(state.isConfirmingRetry, false, 'the confirmation is dismissed');
-  assert.equal(state.isConfirmingReplace, false, 'no other confirmation is pending');
+  // The retry had its own confirmation flag, because it had its own
+  // control. There is now one control and one confirmation.
+  assert.ok(!source.includes('isConfirmingRetry'),
+    'the retry confirmation flag is gone');
+  assert.ok(!source.includes('requestAiDescriptionRetryConfirmation'),
+    'the retry confirmation request is gone');
 });
 
 test('an edited draft is detected against the generated text', () => {
@@ -199,49 +202,11 @@ test('an edited draft is detected against the generated text', () => {
     editedDraft: 'Bản dịch đã sửa.'
   };
 
-  assert.equal(hasEditedAiJobDraft(state), true, 'the edit is detected');
+  assert.equal(hasEditedAiJobDraft(state), true, 'the edited draft is detected');
 
   const unedited = { ...state, editedDraft: translation.description.text };
   assert.equal(hasEditedAiJobDraft(unedited), false,
     'an unedited draft is not reported as edited');
-});
-
-test('the panel asks for the retry confirmation when the draft is edited', () => {
-  const html = render({
-    translation,
-    draftText: 'Bản dịch đã sửa.',
-    hasEditedDraft: true,
-    isConfirmingRetry: true,
-    jobStatus: AI_JOB_STATUSES.Failed,
-    canRetry: true
-  });
-
-  assert.match(html, /Replace your edited translation\?/,
-    'the confirmation is shown');
-  assert.match(html, /your edits are lost/i,
-    'the confirmation says what is at stake');
-  assert.match(html, /Keep My Edit/, 'the edit can be kept');
-});
-
-test('the retry confirmation is not shown before it is requested', () => {
-  const html = render({
-    translation,
-    draftText: 'Bản dịch đã sửa.',
-    hasEditedDraft: true,
-    isConfirmingRetry: false,
-    jobStatus: AI_JOB_STATUSES.Failed,
-    canRetry: true
-  });
-
-  assert.ok(!/Replace your edited translation\?/.test(html),
-    'the confirmation is not shown until it is asked for');
-});
-
-test('the panel wires the retry click to the confirmation', () => {
-  const source = readSource('src', 'components', 'admin', 'AiDescriptionDraftSection.jsx');
-
-  assert.ok(source.includes('handleRetryClick'), 'the retry has its own handler');
-  assert.ok(source.includes('onRequestRetry'), 'the retry asks for the confirmation');
 });
 
 /* ── 2. The permanent discard ──────────────────────────────────────────── */
@@ -484,7 +449,7 @@ test('the panel makes the editor read-only for a failed job', () => {
   assert.match(html, /readonly/i, 'the editor is read-only');
   assert.match(html, /Editing is unavailable/,
     'the panel explains why editing is unavailable');
-  assert.match(html, /Try again/, 'the panel names the recovery action');
+  assert.match(html, /Regenerate Translation/, 'the panel names the recovery action');
 });
 
 test('the panel keeps the editor editable for a completed job', () => {
@@ -510,24 +475,29 @@ test('the auto-save still refuses to run for a job that is not completed', () =>
 
 /* ── 4. The action labels and the presentation ─────────────────────────── */
 
-test('the retry control uses its own icon, not the regenerate one', () => {
+test('the generation control keeps its own icon', () => {
   const source = readSource('src', 'components', 'admin', 'AiDescriptionDraftSection.jsx');
 
-  assert.ok(source.includes('RotateCcw'), 'the retry has its own icon');
+  assert.ok(source.includes('RefreshCw'), 'the generation control has its icon');
+  assert.ok(!source.includes('RotateCcw'),
+    'the retired retry icon is gone with the retired retry control');
 });
 
-test('the panel explains the difference between the two again-controls', () => {
+test('the single generation control is named without a permanent explanation', () => {
   const html = render({
     translation,
     draftText: translation.description.text,
     jobStatus: AI_JOB_STATUSES.Completed,
-    canRetry: true
+    canGenerate: true
   });
 
-  assert.match(html, /Regenerate Translation/, 'the regenerate control is named');
-  assert.match(html, /Try again/, 'the retry control is named');
-  assert.match(html, /attempt chain is kept/,
-    'the panel explains that the retry keeps the attempt chain');
+  // The one control is still offered and still named. The multi-line
+  // explanation of how it differs from the retry is gone — the control
+  // carries its own tooltip instead.
+  assert.match(html, /Regenerate Translation/, 'the generation control is named');
+  assert.ok(!/Try again/.test(html), 'the separate retry control is gone');
+  assert.ok(!/attempt chain is kept/.test(html),
+    'the permanent explanation paragraph is not rendered');
 });
 
 test('the cancel control stays distinct from the discard', () => {

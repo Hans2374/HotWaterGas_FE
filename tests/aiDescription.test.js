@@ -532,6 +532,137 @@ test('applying preserves the requirements the response did not supply', () => {
   assert.equal(merged.recommended.notes, '', 'an untouched field in the other tier is preserved');
 });
 
+/* ── The product name ───────────────────────────────────────────────────── */
+
+test('an empty product name is filled from the selected Steam title', () => {
+  const patch = buildAiDescriptionApplyPatch(fullTranslation, {
+    descriptionText: 'x',
+    currentProductName: '',
+    steamTitle: 'Aurora Echo'
+  });
+
+  assert.equal(patch.name, 'Aurora Echo',
+    'the blank product name is populated from the Steam title');
+});
+
+test('a whitespace-only product name is filled from the selected Steam title', () => {
+  const patch = buildAiDescriptionApplyPatch(fullTranslation, {
+    descriptionText: 'x',
+    currentProductName: '   \t  ',
+    steamTitle: 'Aurora Echo'
+  });
+
+  assert.equal(patch.name, 'Aurora Echo',
+    'a name that carries no visible text counts as empty');
+});
+
+test('a manually entered product name is preserved unchanged', () => {
+  const patch = buildAiDescriptionApplyPatch(fullTranslation, {
+    descriptionText: 'x',
+    currentProductName: 'Tên sản phẩm của tôi',
+    steamTitle: 'Aurora Echo'
+  });
+
+  assert.equal(patch.name, undefined,
+    'a name the administrator typed is never overwritten');
+});
+
+test('a manually entered product name is preserved even when it has surrounding spaces', () => {
+  const patch = buildAiDescriptionApplyPatch(fullTranslation, {
+    descriptionText: 'x',
+    currentProductName: '  My Product  ',
+    steamTitle: 'Aurora Echo'
+  });
+
+  // The name carries text, so it is left exactly as it is — the patch
+  // simply says nothing about it, and the form keeps its own value.
+  assert.equal(patch.name, undefined,
+    'the form keeps the administrator\'s own value, spaces included');
+});
+
+test('the selected Steam title is used, not the search query', () => {
+  // The search query is only the term that was typed to find the game.
+  // The title is the game's actual name, and it is the title that is
+  // applied.
+  const patch = buildAiDescriptionApplyPatch(fullTranslation, {
+    descriptionText: 'x',
+    currentProductName: '',
+    steamTitle: 'Aurora Echo'
+  });
+
+  assert.equal(patch.name, 'Aurora Echo',
+    'the Steam title is applied');
+  assert.ok(patch.name !== 'aurora echo',
+    'the title is applied exactly, not the query that was typed');
+});
+
+test('the Steam title is applied exactly as Steam reports it', () => {
+  const patch = buildAiDescriptionApplyPatch(fullTranslation, {
+    descriptionText: 'x',
+    currentProductName: '',
+    steamTitle: 'Aurora Echo: Special Edition'
+  });
+
+  assert.equal(patch.name, 'Aurora Echo: Special Edition',
+    'the exact title is preserved, punctuation included');
+});
+
+test('a missing Steam title leaves the product name unchanged', () => {
+  const patch = buildAiDescriptionApplyPatch(fullTranslation, {
+    descriptionText: 'x',
+    currentProductName: '',
+    steamTitle: ''
+  });
+
+  assert.equal(patch.name, undefined,
+    'nothing is written when no title is available');
+});
+
+test('a missing Steam title never clears an existing product name', () => {
+  const patch = buildAiDescriptionApplyPatch(fullTranslation, {
+    descriptionText: 'x',
+    currentProductName: 'My Product',
+    steamTitle: undefined
+  });
+
+  assert.equal(patch.name, undefined,
+    'the existing name is left exactly as it was');
+});
+
+test('a whitespace-only Steam title writes nothing', () => {
+  const patch = buildAiDescriptionApplyPatch(fullTranslation, {
+    descriptionText: 'x',
+    currentProductName: '',
+    steamTitle: '   '
+  });
+
+  assert.equal(patch.name, undefined,
+    'a blank title is not a title');
+});
+
+test('the product name is applied alongside every other field', () => {
+  const patch = buildAiDescriptionApplyPatch(fullTranslation, {
+    descriptionText: 'Edited text.',
+    platform: 'Windows, macOS, Linux',
+    currentProductName: '',
+    steamTitle: 'Aurora Echo'
+  });
+
+  assert.equal(patch.name, 'Aurora Echo', 'the product name is applied');
+  assert.equal(patch.description, 'Edited text.', 'the description is applied');
+  assert.equal(patch.platform, 'Windows, macOS, Linux', 'the platform is applied');
+  assert.equal(patch.releaseDate, '2024-01-15', 'the release date is applied');
+  assert.equal(patch.minimum.os, 'Windows 10 64-bit', 'the minimum requirements are applied');
+  assert.equal(patch.recommended.os, 'Windows 11 64-bit', 'the recommended requirements are applied');
+});
+
+test('the product name is not applied when no Steam title was supplied at all', () => {
+  const patch = buildAiDescriptionApplyPatch(fullTranslation, { descriptionText: 'x' });
+
+  assert.equal(patch.name, undefined,
+    'the apply never invents a product name');
+});
+
 /* ── Model metadata ───────────────────────────────────────────────────── */
 
 test('the model metadata is exposed for display', () => {

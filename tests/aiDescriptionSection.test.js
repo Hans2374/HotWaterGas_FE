@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 
+import { extractAiDescriptionSource } from '../src/utils/aiDescriptionMapping.js';
+
 /**
  * A render smoke test for the AI translation review panel.
  *
@@ -12,13 +14,12 @@ import { renderToStaticMarkup } from 'react-dom/server';
  * The requirements this pins down:
  *   - the translated description is shown, with its language, word count
  *     and target-range status;
- *   - the description is labelled **unverified** and never as verified
- *     or fact-checked;
+ *   - the technical translation-status banner and the "Translation
+ *     source" panel are NOT rendered;
  *   - warnings are rendered **by their stable code**;
- *   - source truncation and source sufficiency are visible;
  *   - missing requirements stay unknown rather than being invented;
  *   - macOS/Linux system requirements are never shown;
- *   - the platform list stays a list until the administrator chooses.
+ *   - the platform list is shown, read-only, with no selection control.
  */
 
 /** The Vite dev server used to transform the JSX. */
@@ -42,8 +43,6 @@ const render = (props = {}) =>
       hasSteamSelection: false,
       hasEditedDraft: false,
       isConfirmingReplace: false,
-      selectedPlatform: null,
-      onPlatformSelect: () => {},
       onRequestReplace: () => {},
       onConfirmReplace: () => {},
       onCancelReplace: () => {},
@@ -133,65 +132,122 @@ test('the translated description is shown', () => {
   assert.match(html, /Aurora Echo là một trò chơi/, 'the translated text is rendered');
 });
 
-test('the language and the server word count are shown', () => {
+test('the word count is shown', () => {
   const html = render({ translation, draftText: translation.description.text });
 
-  assert.match(html, /Language: vi/, 'the language is shown');
+  // The word count has practical value: it tells the administrator how
+  // much text there is without them counting it.
   assert.match(html, /42 words/, 'the server-returned word count is shown');
 });
 
-test('the target-range status is shown', () => {
+test('the language is not shown', () => {
   const html = render({ translation, draftText: translation.description.text });
 
-  assert.match(html, /within the target length/, 'a within-range translation says so');
+  // Vietnamese is what this feature always produces, so stating it
+  // teaches the administrator nothing.
+  assert.ok(!/Language:/.test(html), 'the language is not shown');
 });
 
-test('a translation outside the target range says so without failing', () => {
+test('the generation target is not shown', () => {
+  const html = render({ translation, draftText: translation.description.text });
+
+  // The target is an internal quality guideline, not an
+  // administrator-facing requirement. Presenting it would make a
+  // perfectly good description look defective.
+  assert.ok(!/within the target length/.test(html),
+    'the within-range status is not shown');
+  assert.ok(!/outside the target length/.test(html),
+    'the outside-range status is not shown');
+  assert.ok(!/informational/.test(html),
+    'the target-range wording is not shown');
+});
+
+test('a translation outside the target range is not presented as a problem', () => {
   const outside = {
     ...translation,
     description: { ...translation.description, withinTargetRange: false }
   };
   const html = render({ translation: outside, draftText: outside.description.text });
 
-  assert.match(html, /outside the target length/, 'the status is shown');
-  assert.match(html, /informational/, 'it is marked as informational');
+  // The description is still shown, and nothing about the target range
+  // is mentioned at all — neither as an error nor as a warning.
+  assert.match(html, /Aurora Echo là một trò chơi/,
+    'the description is still shown');
+  assert.ok(!/target length/.test(html),
+    'the target range is not mentioned at all');
+  assert.ok(!/ai-draft-error/.test(html),
+    'nothing about the description became an error');
 });
 
-/* ── The unverified label ────────────────────────────────────────────── */
+/* ── The removed technical metadata ──────────────────────────────────── */
 
-test('the description is labelled unverified', () => {
+test('the translation-status banner is not rendered', () => {
   const html = render({ translation, draftText: translation.description.text });
 
-  assert.match(html, /Not verified/, 'the description is marked as not verified');
-  assert.match(html, /machine translation/i, 'it says what the text actually is');
+  // The banner described the *pipeline*, not the product. It is a
+  // presentation element only, and it is gone.
+  assert.ok(!/Not verified/.test(html),
+    'the translation-status banner is not rendered');
+  assert.ok(!/machine translation, not fact-checked/i.test(html),
+    'the banner wording is not rendered');
+  assert.ok(!/ai-description-unverified-badge/.test(html),
+    'the banner element is not rendered at all');
 });
 
-test('the description is never labelled verified or fact-checked', () => {
+test('the Translation source panel is not rendered', () => {
   const html = render({ translation, draftText: translation.description.text });
 
-  // The only "fact-check" wording in the panel is the *negation* — the
-  // label says the translation was NOT fact-checked. A bare claim is
-  // never made.
-  const claims = html.match(/(?<!not )fact-?checked/gi) || [];
-  assert.equal(claims.length, 0,
-    'the panel never claims the description was fact-checked');
+  assert.ok(!/Translation source/.test(html),
+    'the Translation source panel is not rendered');
 
-  // No bare "Verified" label is rendered either.
-  assert.ok(!/>Verified</.test(html), 'no bare "Verified" label is rendered');
-  assert.match(html, /Not verified/, 'the description is labelled as not verified');
+  // Every field that panel displayed must be gone too.
+  for (const label of [
+    'Primary field',
+    'Truncated',
+    'Source sufficient',
+    'Supplementary fields',
+    'Skipped fields',
+    'source token'
+  ]) {
+    assert.ok(!html.includes(label), `the "${label}" metadata is not rendered`);
+  }
 });
 
-/* ── Warnings, by code ───────────────────────────────────────────────── */
-
-test('the warnings are rendered with their stable code', () => {
+test('the source block count and token count are not rendered', () => {
   const html = render({ translation, draftText: translation.description.text });
 
-  assert.match(html, /data-warning-code="source_truncated"/,
-    'the warning carries its stable code as an attribute');
-  assert.match(html, /source_truncated/, 'the code is visible as text');
+  assert.ok(!/block\(s\) translated/.test(html),
+    'the translated block count is not rendered');
+  assert.ok(!/minimum \d/.test(html),
+    'the minimum source token count is not rendered');
 });
 
-test('the warning wording does not depend on the upstream message', () => {
+test('the pipeline metadata is still available to the application', () => {
+  // Removing the PANEL must not remove the DATA. The source metadata is
+  // still carried by the response and still reachable through the
+  // mapping module, so nothing else in the application depends on the
+  // panel being rendered.
+  assert.equal(typeof extractAiDescriptionSource, 'function',
+    'the source metadata mapper still exists');
+  assert.equal(typeof extractAiDescriptionSource(translation).primaryField, 'string',
+    'the source metadata is still extractable from the response');
+});
+
+/* ── The warnings block is no longer shown ──────────────────────────── */
+
+test('the warnings block is not rendered', () => {
+  const html = render({ translation, draftText: translation.description.text });
+
+  // The warnings were pipeline diagnostics, not product information.
+  assert.ok(!html.includes('data-warning-code'),
+    'no warning carries its stable code');
+  assert.ok(!html.includes('source_truncated'),
+    'the truncation warning is not shown');
+  assert.ok(!html.includes('ai-description-warning-list'),
+    'the warning list is not rendered');
+});
+
+test('the warnings block is not rendered for a reworded warning', () => {
   const reworded = {
     ...translation,
     warnings: [{
@@ -203,63 +259,58 @@ test('the warning wording does not depend on the upstream message', () => {
   };
   const html = render({ translation: reworded, draftText: reworded.description.text });
 
-  assert.match(html, /Partial translation/, 'the label comes from the code');
+  assert.ok(!html.includes('Partial translation'),
+    'no warning label is shown');
   assert.ok(!html.includes('A completely different sentence than before.'),
-    'the upstream message is not the thing the UI shows');
+    'the upstream message is not shown either');
 });
 
-/* ── The description source ──────────────────────────────────────────── */
+/* ── The description source is no longer shown ─────────────────────────── */
 
-test('the primary source field is shown', () => {
+test('the primary source field is not shown', () => {
   const html = render({ translation, draftText: translation.description.text });
 
-  assert.match(html, /Primary field/, 'the primary field is labelled');
-  assert.match(html, /Detailed description/, 'the primary field is named');
+  // The source panel is gone: which Steam field was translated is a
+  // pipeline diagnostic, not product information.
+  assert.ok(!html.includes('Primary field'), 'the primary field is not labelled');
+  assert.ok(!html.includes('Detailed description'),
+    'the primary field is not named');
 });
 
-test('the supplementary and skipped source fields are shown', () => {
+test('the supplementary and skipped source fields are not shown', () => {
   const html = render({ translation, draftText: translation.description.text });
 
-  assert.match(html, /Supplementary fields:/, 'the supplementary fields are listed');
-  assert.match(html, /About this game/, 'the supplementary field is named');
-  assert.match(html, /Skipped fields:/, 'the skipped fields are listed');
-  assert.match(html, /Short description/, 'the skipped field is named');
+  assert.ok(!html.includes('Supplementary fields:'),
+    'the supplementary fields are not listed');
+  assert.ok(!html.includes('About this game'), 'the supplementary field is not named');
+  assert.ok(!html.includes('Skipped fields:'), 'the skipped fields are not listed');
+  assert.ok(!html.includes('Short description'), 'the skipped field is not named');
 });
 
-test('source truncation is visible', () => {
+test('source truncation is not shown as source metadata', () => {
   const html = render({ translation, draftText: translation.description.text });
 
-  assert.match(html, /Truncated/, 'truncation is labelled');
-  assert.match(html, /2 block\(s\) dropped/, 'the dropped-block count is shown');
+  assert.ok(!html.includes('Truncated'), 'truncation is not labelled');
+  assert.ok(!html.includes('2 block(s) dropped'), 'the dropped-block count is not shown');
 });
 
-test('a non-truncated source says so', () => {
-  const complete = {
-    ...translation,
-    descriptionSource: { ...translation.descriptionSource, truncated: false, droppedBlocks: 0 },
-    warnings: []
-  };
-  const html = render({ translation: complete, draftText: complete.description.text });
-
-  assert.match(html, /Truncated<\/span><span[^>]*>No/, 'the source is not truncated');
-});
-
-test('source sufficiency is visible', () => {
+test('source sufficiency is not shown as source metadata', () => {
   const html = render({ translation, draftText: translation.description.text });
 
-  assert.match(html, /Source sufficient/, 'sufficiency is labelled');
-  assert.match(html, /too little material/, 'the insufficient source says so');
+  assert.ok(!html.includes('Source sufficient'), 'sufficiency is not labelled');
+  assert.ok(!html.includes('too little material'),
+    'the insufficient source is not described');
+  assert.ok(!html.includes('enough material'),
+    'the sufficient source is not described');
 });
 
-test('a sufficient source says so', () => {
-  const sufficient = {
-    ...translation,
-    descriptionSource: { ...translation.descriptionSource, sourceSufficient: true },
-    warnings: []
-  };
-  const html = render({ translation: sufficient, draftText: sufficient.description.text });
+test('a truncated source is not reported through a warnings block', () => {
+  // The source metadata and the warnings block are both gone from the
+  // panel: neither is product information.
+  const html = render({ translation, draftText: translation.description.text });
 
-  assert.match(html, /enough material/, 'the sufficient source says so');
+  assert.ok(!html.includes('data-warning-code="source_truncated"'),
+    'the truncation warning is not rendered');
 });
 
 /* ── Release date ────────────────────────────────────────────────────── */
@@ -290,7 +341,7 @@ test('a missing requirement stays unknown rather than being invented', () => {
   const html = render({ translation, draftText: translation.description.text });
 
   assert.match(html, /Unknown/, 'the missing field is shown as unknown');
-  assert.match(html, /not stated by Steam/i, 'the missing tier is stated');
+  assert.match(html, /Not stated by Steam/i, 'the missing tier is stated');
 });
 
 test('the recommended tier is shown separately from the minimum', () => {
@@ -306,7 +357,7 @@ test('no macOS or Linux system requirement is ever shown', () => {
   // The *platform list* may include macOS and Linux — Steam publishes
   // them. What must never appear is a macOS/Linux **requirements
   // block**: the contract carries the PC tier only.
-  const headings = html.match(/class="ai-review-title"[^>]*>[^<]*(<[^>]*>)*[^<]*requirements/gi) || [];
+  const headings = html.match(/class="ai-review-item-label"[^>]*>[^<]*(<[^>]*>)*[^<]*requirements/gi) || [];
   assert.equal(headings.length, 1, 'there is exactly one requirements block');
   assert.match(headings[0], /Windows \/ PC requirements/i,
     'the single requirements block is the Windows/PC one');
@@ -320,12 +371,10 @@ test('no macOS or Linux system requirement is ever shown', () => {
   }
 });
 
-test('the panel states that only Windows requirements are included', () => {
+test('the requirements block is titled for Windows/PC', () => {
   const html = render({ translation, draftText: translation.description.text });
 
   assert.match(html, /Windows \/ PC requirements/, 'the block is titled for Windows/PC');
-  assert.match(html, /not part of this translation/i,
-    'the panel explains that the other platforms are not included');
 });
 
 /* ── Platforms ───────────────────────────────────────────────────────── */
@@ -338,29 +387,78 @@ test('the platform list is shown as a list', () => {
   assert.match(html, /Linux/, 'Linux is listed');
 });
 
-test('the platform field is left alone until the administrator chooses', () => {
+test('the Platform availability section is kept', () => {
   const html = render({ translation, draftText: translation.description.text });
 
-  assert.match(html, /Choose which value to persist/i,
-    'the panel asks for an explicit choice');
-  assert.match(html, /left unchanged until you choose/i,
-    'the panel states that nothing is written yet');
+  assert.match(html, /Platform availability/,
+    'the section heading is still shown');
 });
 
-test('the platform choices are a radio group', () => {
+test('the platform selection controls are gone', () => {
   const html = render({ translation, draftText: translation.description.text });
 
-  assert.match(html, /role="radiogroup"/, 'the choices are a radio group');
-  assert.match(html, /aria-label="Platform to persist"/, 'the group is labelled');
-  assert.match(html, /All of them \(joined\)/, 'the joined option is offered');
+  // No radio group, no per-platform buttons, no "all of them" option.
+  assert.ok(!/role="radiogroup"/.test(html),
+    'there is no platform radio group');
+  assert.ok(!/aria-label="Platform to persist"/.test(html),
+    'there is no platform selection group');
+  assert.ok(!/All of them \(joined\)/.test(html),
+    'the "All of them (joined)" option is not rendered');
+  assert.ok(!/ai-description-platform-choice/.test(html),
+    'no platform choice control is rendered');
+  assert.ok(!/ai-description-platform-choices/.test(html),
+    'no platform choice container is rendered');
+});
+
+test('the panel no longer asks the administrator to choose a platform', () => {
+  const html = render({ translation, draftText: translation.description.text });
+
+  assert.ok(!/Choose which value to persist/i.test(html),
+    'the explanatory text asking for a choice is not rendered');
+  assert.ok(!/left unchanged until you choose/i.test(html),
+    'the notice about waiting for a choice is not rendered');
+  assert.ok(!/ai-description-platform-notice/.test(html),
+    'the platform notice element is not rendered');
+});
+
+test('no button in the platform section can change the platform', () => {
+  const html = render({ translation, draftText: translation.description.text });
+
+  // The platform list is rendered as list items, never as buttons. A
+  // button would be an interactive control the administrator could use
+  // to override the Steam-derived value.
+  const platformBlock = html.slice(
+    html.indexOf('Platform availability'),
+    html.indexOf('Windows / PC requirements')
+  );
+
+  assert.ok(platformBlock.length > 0, 'the platform block was located');
+  assert.ok(!/<button/.test(platformBlock),
+    'the platform block contains no button at all');
+  assert.ok(!/<input/.test(platformBlock),
+    'the platform block contains no input at all');
+});
+
+test('the platform is still shown when Steam states none', () => {
+  const withoutPlatforms = {
+    ...translation,
+    platforms: { values: [] }
+  };
+  const html = render({ translation: withoutPlatforms, draftText: withoutPlatforms.description.text });
+
+  assert.match(html, /Platform availability/, 'the section is still shown');
+  assert.match(html, /Not stated by Steam/i,
+    'the unknown platform is stated as unknown, never invented');
 });
 
 /* ── Lifecycle ───────────────────────────────────────────────────────── */
 
-test('without a translation the panel offers to translate', () => {
+test('without a translation the panel offers the generation control', () => {
   const html = render({ translation: null });
 
-  assert.match(html, /Translate Steam Description/, 'the generate button is offered');
+  // With no successful translation, the derived label is "Generate
+  // Translation" — the control starts a *first* translation.
+  assert.match(html, /Generate Translation/, 'the generation button is offered');
 });
 
 test('without a translation the panel says a Steam game is needed', () => {
@@ -422,7 +520,7 @@ test('an error is shown as an alert and leaves the form usable', () => {
 
   assert.match(html, /role="alert"/, 'the error is an alert');
   assert.match(html, /could not be reached/, 'the message is shown');
-  assert.match(html, /Translate Steam Description/, 'the form is still usable');
+  assert.match(html, /Generate Translation/, 'the form is still usable');
 });
 
 test('the busy state is announced politely', () => {
@@ -543,7 +641,7 @@ test('the persistent not-saved warning is shown once the retries are exhausted',
   assert.match(html, /role="alert"/, 'the warning is an alert');
 });
 
-test('the elapsed time is derived from the backend timestamps', () => {
+test('the elapsed time is not shown to the administrator', () => {
   const html = render({
     jobStatus: 'Completed',
     translation,
@@ -551,15 +649,9 @@ test('the elapsed time is derived from the backend timestamps', () => {
     jobElapsedMs: 30000
   });
 
-  assert.match(html, /Elapsed: 30s/, 'the elapsed time is shown');
-
-  const unknown = render({
-    jobStatus: 'Processing',
-    jobElapsedMs: null
-  });
-
-  assert.ok(!/Elapsed:/.test(unknown),
-    'no elapsed time is invented when the backend supplied no start time');
+  // The elapsed time is a development diagnostic. It stays in the logs
+  // and in the job record, but it is not part of the admin interface.
+  assert.ok(!/Elapsed:/.test(html), 'the elapsed time is not rendered');
 });
 
 test('the cancel control is offered while a job is running', () => {
@@ -568,11 +660,16 @@ test('the cancel control is offered while a job is running', () => {
   assert.match(html, />Cancel</, 'the cancel control is offered');
 });
 
-test('the retry control is offered only when a retry is possible', () => {
-  const offered = render({ jobStatus: 'Failed', canRetry: true });
-  assert.match(offered, /Try again/, 'the retry control is offered');
+test('the separate retry control is gone', () => {
+  // There is exactly one generation action in the admin UI. The
+  // "Try again" control is gone, and the single generation button
+  // covers the failed case too.
+  const failed = render({ jobStatus: 'Failed', canGenerate: true });
+  assert.ok(!/Try again/.test(failed), 'the retry control is not rendered');
+  assert.match(failed, /Generate Translation/,
+    'the single generation control covers the failure case');
 
-  const notOffered = render({ jobStatus: 'Queued', canRetry: false });
-  assert.ok(!/Try again/.test(notOffered),
-    'the retry control is not offered for a running job');
+  const running = render({ jobStatus: 'Queued', canGenerate: false });
+  assert.ok(!/Try again/.test(running),
+    'no second generation control appears for a running job');
 });

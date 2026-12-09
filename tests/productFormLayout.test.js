@@ -69,8 +69,6 @@ const render = (props = {}) =>
         isConfirmingReplace: false,
         isConfirmingRetry: false,
         isConfirmingDiscard: false,
-        selectedPlatform: null,
-        onPlatformSelect: () => {},
         onRequestReplace: () => {},
         onConfirmReplace: () => {},
         onCancelReplace: () => {},
@@ -115,11 +113,21 @@ test('the merged card carries the approved heading', () => {
     'the card names both halves in one heading');
 });
 
-test('the merged card carries an explanatory subtitle', () => {
+test('the merged card header carries the heading and no subtitle', () => {
   const html = render();
 
-  assert.match(html, /steam-ai-hint/, 'the subtitle is rendered');
-  assert.match(html, /Vietnamese/, 'the subtitle says what the AI produces');
+  assert.match(html, /class="steam-ai-header"/, 'the card header is rendered');
+  assert.match(html, /<h3 class="form-card-title steam-ai-title">/,
+    'the heading is the header content');
+
+  // The card currently renders no subtitle: the header holds the heading
+  // only, and the guidance lives in the panels below it.
+  const header = html.slice(
+    html.indexOf('steam-ai-header'),
+    html.indexOf('steam-ai-query-field')
+  );
+  assert.ok(!/<p[\s>]/.test(header), 'the header holds no subtitle paragraph');
+  assert.ok(!html.includes('steam-ai-hint'), 'no subtitle element is rendered');
 });
 
 test('the merged card is a single card, not two', () => {
@@ -220,6 +228,55 @@ test('the input reserves room so its text never runs under the icon', () => {
   );
 
   assert.match(rule, /padding-right/, 'the input reserves space on the right');
+});
+
+/* ── The search field's cursor ───────────────────────────────────────── */
+
+test('the editable search field shows a text cursor', () => {
+  const css = readSource('src', 'components', 'admin', 'SteamAiDescriptionSection.css');
+
+  const rule = css.slice(
+    css.indexOf('.steam-search-input {'),
+    css.indexOf('.steam-search-input-wrap.is-disabled')
+  );
+
+  assert.match(rule, /cursor:\s*text/, 'the editable field shows the text cursor');
+});
+
+test('the search field is not given a prohibited cursor just because the search cannot run', () => {
+  const css = readSource('src', 'components', 'admin', 'SteamAiDescriptionSection.css');
+
+  // The wrapper's `is-disabled` class used to carry `cursor: not-allowed`
+  // for the input, but that class also appeared whenever a search simply
+  // could not start (an empty query, or a search already running) — while
+  // the field itself stayed fully editable. The cursor must therefore be
+  // driven by the element's real `:disabled` state.
+  const wrapperRule = css.slice(
+    css.indexOf('.steam-search-input-wrap.is-disabled .steam-search-input {'),
+    css.indexOf('.steam-search-input:disabled')
+  );
+
+  assert.ok(!/not-allowed/.test(wrapperRule),
+    'the wrapper class does not impose a prohibited cursor on the field');
+
+  assert.match(css, /\.steam-search-input:disabled[^{]*\{[^}]*cursor:\s*not-allowed/,
+    'a genuinely disabled field still shows the prohibited cursor');
+});
+
+test('the search field stays editable when a search cannot be started', () => {
+  const html = render({
+    searchQuery: '',
+    canSearch: false,
+    isDisabled: false
+  });
+
+  // The field must not be disabled, and the wrapper must not carry the
+  // disabled class — that class is what dimmed the field and gave it the
+  // prohibited cursor.
+  assert.ok(!/id="field-steam-search-query"[^>]*\sdisabled/.test(html),
+    'the field is not disabled');
+  assert.ok(!/steam-search-input-wrap is-disabled/.test(html),
+    'the wrapper is not marked disabled');
 });
 
 /* ── The two product names ───────────────────────────────────────────── */

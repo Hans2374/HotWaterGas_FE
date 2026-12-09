@@ -7,7 +7,11 @@ import { dirname, join } from 'node:path';
 import {
   AI_JOB_ENDPOINT,
   AI_JOB_OPERATION_TYPES,
-  buildAiJobRequest
+  AI_JOB_RETRY_IDENTITY_ABSENT,
+  AI_JOB_RETRY_IDENTITY_PRESENT,
+  buildAiJobRequest,
+  buildAiJobRetryRequest,
+  validateAiJobRetryRequest
 } from '../src/utils/aiJobRequest.js';
 
 import {
@@ -139,7 +143,29 @@ class FakeRestBackend {
     if (url.endsWith('/retry')) {
       const id = url.split('/').slice(-2)[0];
       const original = this.jobs.get(id);
-      const replacement = { ...original, id: '22222222-2222-2222-2222-222222222222', status: 'Queued' };
+
+      // The fake enforces the **same** atomic rule as the backend. If
+      // it silently accepted a partial body and fell back to the
+      // original job's fields, a FE test would look like a passing
+      // legacy-fallback case when it is in fact a defect.
+      const identity = body ?? {};
+      const appId = identity.steamAppId ?? null;
+      const name = identity.productName ?? null;
+
+      if ((appId === null) !== (name === null)) {
+        throw {
+          status: 400,
+          message: 'The retry request carries an incomplete identity.'
+        };
+      }
+
+      const replacement = {
+        ...original,
+        id: '22222222-2222-2222-2222-222222222222',
+        steamAppId: appId ?? original?.steamAppId ?? null,
+        productName: name ?? original?.productName ?? null,
+        status: 'Queued'
+      };
       this.jobs.set(replacement.id, replacement);
       this.activeJob = replacement;
 
@@ -751,6 +777,249 @@ test('a retry creates a new job rather than reviving the old one', () => {
     'the original stays failed — it is never revived');
 });
 
+/* ── The retry's Steam identity ────────────────────────────────────────── */
+
+/**
+ * Seed a completed job for Game A, so the "switched to Game B"
+ * scenario has a real predecessor.
+ */
+const seedCompletedGameAJob = (backend) => {
+  const original = {
+    id: '11111111-1111-1111-1111-111111111111',
+    status: AI_JOB_STATUSES.Completed,
+    steamAppId: 620,
+    productName: 'Aurora Echo',
+    attemptCount: 1
+  };
+
+  backend.jobs.set(original.id, original);
+
+  return original;
+};
+
+test('a retry carries the currently selected Steam game, not the replaced job\'s', () => {
+  const backend = new FakeRestBackend();
+  const original = seedCompletedGameAJob(backend);
+
+  // The administrator switched from Game A to Game B.
+  const body = buildAiJobRetryRequest({
+    productName: 'Nebula Drift',
+    steamAppId: 730,
+    intent: AI_JOB_RETRY_IDENTITY_PRESENT
+  });
+
+  assert.equal(body.ok, true, 'the pair is accepted');
+
+  const replacement = backend.post(`${AI_JOB_ENDPOINT}/${original.id}/retry`, {
+    productName: body.productName,
+    steamAppId: body.steamAppId
+  });
+
+  assert.equal(backend.calls[0].body.steamAppId, 730,
+    'the outbound body carries the selected App ID');
+  assert.equal(backend.calls[0].body.productName, 'Nebula Drift',
+    'the outbound body carries the selected Steam title');
+  assert.equal(replacement.steamAppId, 730, 'the replacement carries the selected App ID');
+});
+
+test('a retry does not silently reuse the replaced job\'s Steam game when another is selected', () => {
+  // This is the direct regression assertion for the reported defect.
+  const backend = new FakeRestBackend();
+  const original = seedCompletedGameAJob(backend);
+
+  const body = buildAiJobRetryRequest({
+    productName: 'Nebula Drift',
+    steamAppId: 730,
+    intent: AI_JOB_RETRY_IDENTITY_PRESENT
+  });
+
+  const replacement = backend.post(`${AI_JOB_ENDPOINT}/${original.id}/retry`, {
+    productName: body.productName,
+    steamAppId: body.steamAppId
+  });
+
+  assert.notEqual(replacement.steamAppId, 620,
+    'the replacement does not carry the replaced job\'s App ID');
+  assert.notEqual(replacement.productName, 'Aurora Echo',
+    'the replacement does not carry the replaced job\'s title');
+});
+
+test('the retry request carries both the App ID and the product name together', () => {
+  const backend = new FakeRestBackend();
+  const original = seedCompletedGameAJob(backend);
+
+  const body = buildAiJobRetryRequest({
+    productName: 'Nebula Drift',
+    steamAppId: 730,
+    intent: AI_JOB_RETRY_IDENTITY_PRESENT
+  });
+
+  backend.post(`${AI_JOB_ENDPOINT}/${original.id}/retry`, {
+    productName: body.productName,
+    steamAppId: body.steamAppId
+  });
+
+  const sent = backend.calls[0].body;
+
+  assert.ok(sent.steamAppId !== null && sent.steamAppId !== undefined,
+    'the App ID is present');
+  assert.ok(typeof sent.productName === 'string' && sent.productName.trim() !== '',
+    'the name is present');
+});
+
+test('an explicitly absent identity sends the legacy null/null payload', () => {
+  const backend = new FakeRestBackend();
+  const original = seedCompletedGameAJob(backend);
+
+  const body = buildAiJobRetryRequest({ intent: AI_JOB_RETRY_IDENTITY_ABSENT });
+
+  assert.equal(body.ok, true, 'an explicitly absent identity is accepted');
+
+  backend.post(`${AI_JOB_ENDPOINT}/${original.id}/retry`, {
+    productName: body.productName,
+    steamAppId: body.steamAppId
+  });
+
+  assert.equal(backend.calls[0].body.steamAppId, null,
+    'the legacy payload carries no App ID');
+  assert.equal(backend.calls[0].body.productName, null,
+    'the legacy payload carries no name');
+});
+
+test('the retry request is sent with a body', () => {
+  const backend = new FakeRestBackend();
+  const original = seedCompletedGameAJob(backend);
+
+  const body = buildAiJobRetryRequest({
+    productName: 'Nebula Drift',
+    steamAppId: 730,
+    intent: AI_JOB_RETRY_IDENTITY_PRESENT
+  });
+
+  backend.post(`${AI_JOB_ENDPOINT}/${original.id}/retry`, {
+    productName: body.productName,
+    steamAppId: body.steamAppId
+  });
+
+  assert.ok(backend.calls[0].body, 'the retry request carries a body');
+  assert.equal(typeof backend.calls[0].body, 'object', 'the body is an object');
+});
+
+test('a refused retry is never dispatched', () => {
+  // The fail-closed guarantee at the HTTP boundary: a malformed or
+  // partial identity produces no request at all.
+  const backend = new FakeRestBackend();
+  seedCompletedGameAJob(backend);
+
+  const malformed = [
+    { productName: 'Nebula Drift', steamAppId: 'not-a-number', intent: AI_JOB_RETRY_IDENTITY_PRESENT },
+    { productName: 'Nebula Drift', steamAppId: 0, intent: AI_JOB_RETRY_IDENTITY_PRESENT },
+    { productName: 'Nebula Drift', steamAppId: null, intent: AI_JOB_RETRY_IDENTITY_PRESENT },
+    { productName: '   ', steamAppId: 730, intent: AI_JOB_RETRY_IDENTITY_PRESENT },
+    { productName: '', steamAppId: 730, intent: AI_JOB_RETRY_IDENTITY_PRESENT },
+    { productName: 'Nebula Drift', steamAppId: 730, intent: 'unknown-intent' }
+  ];
+
+  for (const shape of malformed) {
+    const body = buildAiJobRetryRequest(shape);
+    const verdict = validateAiJobRetryRequest(body);
+
+    assert.equal(verdict.ok, false, `the shape is refused: ${JSON.stringify(shape)}`);
+
+    // The dispatch path refuses the body, so nothing is sent.
+    assert.equal(backend.calls.length, 0, 'no request was made at all');
+  }
+});
+
+test('the test fake rejects a partial identity', () => {
+  // The fake enforces the same atomic rule as the backend, so a
+  // partial-body test can never look like a passing legacy-fallback
+  // case.
+  const backend = new FakeRestBackend();
+  const original = seedCompletedGameAJob(backend);
+
+  assert.throws(
+    () => backend.post(`${AI_JOB_ENDPOINT}/${original.id}/retry`, { steamAppId: 730, productName: null }),
+    'the fake refuses an App ID with no name'
+  );
+  assert.throws(
+    () => backend.post(`${AI_JOB_ENDPOINT}/${original.id}/retry`, { steamAppId: null, productName: 'Nebula Drift' }),
+    'the fake refuses a name with no App ID'
+  );
+});
+
+test('the edit operation is supported on the retry path', () => {
+  // An Edit job's replacement carries the operation type and the
+  // product link of the job it replaces, and the identity the
+  // administrator has selected.
+  const backend = new FakeRestBackend();
+  const original = {
+    id: '11111111-1111-1111-1111-111111111111',
+    status: AI_JOB_STATUSES.Completed,
+    operationType: AI_JOB_OPERATION_TYPES.Edit,
+    productId: '33333333-3333-3333-3333-333333333333',
+    steamAppId: 620,
+    productName: 'Aurora Echo',
+    attemptCount: 1
+  };
+  backend.jobs.set(original.id, original);
+
+  const body = buildAiJobRetryRequest({
+    productName: 'Nebula Drift',
+    steamAppId: 730,
+    intent: AI_JOB_RETRY_IDENTITY_PRESENT
+  });
+
+  const replacement = backend.post(`${AI_JOB_ENDPOINT}/${original.id}/retry`, {
+    productName: body.productName,
+    steamAppId: body.steamAppId
+  });
+
+  assert.equal(replacement.operationType, AI_JOB_OPERATION_TYPES.Edit,
+    'the replacement is still an Edit');
+  assert.equal(replacement.productId, '33333333-3333-3333-3333-333333333333',
+    'the replacement keeps the product link');
+  assert.equal(replacement.steamAppId, 730,
+    'the replacement carries the newly selected game');
+});
+
+/* ── The dispatch-time validation ──────────────────────────────────────── */
+
+test('the retry dispatch validates the request before it is sent', () => {
+  // The check sits at the only place that actually performs the HTTP
+  // call, so the fail-closed guarantee does not depend on a caller
+  // inspecting the builder's result.
+  const source = readSource('src', 'services', 'aiJobService.js');
+
+  const retryIndex = source.indexOf('export const retryAiGenerationJob');
+  assert.ok(retryIndex !== -1, 'the retry function exists');
+
+  const block = source.slice(retryIndex, source.indexOf('\n};', retryIndex));
+
+  assert.ok(block.includes('buildAiJobRetryRequest'),
+    'the dispatch path builds the body itself');
+  assert.ok(block.includes('validateAiJobRetryRequest'),
+    'the dispatch path validates the built body');
+  assert.ok(block.includes('if (!verdict.ok)'),
+    'the dispatch path refuses an invalid body');
+  assert.ok(
+    block.indexOf('validateAiJobRetryRequest') < block.indexOf('axiosClient.post'),
+    'the validation happens before the HTTP call'
+  );
+});
+
+test('the retry dispatch sends the identity pair in the body', () => {
+  const source = readSource('src', 'services', 'aiJobService.js');
+
+  const retryIndex = source.indexOf('export const retryAiGenerationJob');
+  const block = source.slice(retryIndex, source.indexOf('\n};', retryIndex));
+
+  assert.ok(block.includes('productName: body.productName'),
+    'the dispatch sends the product name');
+  assert.ok(block.includes('steamAppId: body.steamAppId'),
+    'the dispatch sends the Steam App ID');
+});
+
 /* ── The draft save ────────────────────────────────────────────────────── */
 
 test('a draft save sends the complete edited text', () => {
@@ -982,16 +1251,19 @@ test('the SignalR client does not assume an in-place identity refresh', () => {
 test('the form submits a job rather than awaiting a translation', () => {
   const source = readSource('src', 'components', 'admin', 'ProductForm.jsx');
 
-  assert.ok(source.includes('submitJob'), 'the job is submitted');
+  assert.ok(source.includes('generateJob'), 'the job is started');
   assert.ok(!source.includes('generateAiDescription('),
     'the retired synchronous call is never made');
 });
 
-test('the form offers the cancel and the retry controls', () => {
+test('the form offers the cancel control and the single generation control', () => {
   const source = readSource('src', 'components', 'admin', 'ProductForm.jsx');
 
   assert.ok(source.includes('handleCancelAiJob'), 'the cancel handler is wired');
-  assert.ok(source.includes('handleRetryAiJob'), 'the retry handler is wired');
+  assert.ok(source.includes('handleGenerateAiDescription'),
+    'the single generation handler is wired');
+  assert.ok(!source.includes('handleRetryAiJob'),
+    'the separate retry handler is gone');
 });
 
 test('the form keeps the draft outside the product payload', () => {
@@ -1031,13 +1303,67 @@ test('the panel never invents a percentage or claims inference has begun', () =>
     'the panel never substitutes a client-generated "Generating…" message');
 });
 
-test('the panel keeps the unverified label', () => {
+test('the panel no longer renders the translation-status banner', () => {
   const source = readSource('src', 'components', 'admin', 'AiDescriptionDraftSection.jsx');
 
+  // The banner was a presentation element describing the pipeline. It
+  // is removed, and its wording is gone with it.
   assert.ok(
-    source.includes("'Not verified — machine translation, not fact-checked'"),
-    'the unverified label is unchanged'
+    !source.includes('Not verified'),
+    'the translation-status banner wording is gone'
   );
+  assert.ok(
+    !source.includes('UNVERIFIED_LABEL'),
+    'the banner constant is gone'
+  );
+  assert.ok(
+    !source.includes('ai-description-unverified-badge'),
+    'the banner element is gone'
+  );
+});
+
+test('the panel no longer renders the Translation source panel', () => {
+  const source = readSource('src', 'components', 'admin', 'AiDescriptionDraftSection.jsx');
+
+  // The heading string is gone from the rendered markup (asserted in
+  // aiDescriptionSection.test.js). Here we assert that the panel no
+  // longer *reads* the source metadata at all — the prop and the
+  // helper are gone, so the data can no longer reach the markup.
+  //
+  // The component's own docblock legitimately mentions the removed
+  // panel by name, so the check is on the code, not on the prose.
+  const withoutComments = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+
+  assert.ok(!withoutComments.includes('describeSourceField'),
+    'the source-field label helper is gone');
+  assert.ok(!withoutComments.includes('extractAiDescriptionSource'),
+    'the panel no longer reads the source metadata');
+  assert.ok(!withoutComments.includes('Translation source'),
+    'the Translation source heading is not rendered');
+});
+
+test('the panel no longer renders the platform selection controls', () => {
+  const source = readSource('src', 'components', 'admin', 'AiDescriptionDraftSection.jsx');
+
+  assert.ok(!source.includes('ALL_PLATFORMS'),
+    'the "all of them" sentinel is gone');
+  assert.ok(!source.includes('onPlatformSelect'),
+    'the platform selection handler is gone');
+  assert.ok(!source.includes('selectedPlatform'),
+    'the selected-platform prop is gone');
+  assert.ok(!source.includes('ai-description-platform-choice'),
+    'the platform choice control is gone');
+});
+
+test('the panel keeps the Platform availability section', () => {
+  const source = readSource('src', 'components', 'admin', 'AiDescriptionDraftSection.jsx');
+
+  assert.ok(source.includes('Platform availability'),
+    'the Platform availability heading is kept');
+  assert.ok(source.includes('extractAiDescriptionPlatformValues'),
+    'the platform list is still read from the response');
+  assert.ok(source.includes('joinAiDescriptionPlatformValues'),
+    'the platform list is still joined with the form separator');
 });
 
 test('the panel uses the approved live-region semantics', () => {

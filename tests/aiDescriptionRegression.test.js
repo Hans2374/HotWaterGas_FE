@@ -181,8 +181,8 @@ test('the translation never writes to the form without an explicit apply', () =>
   const generateBlock = source.slice(generateIndex, applyIndex);
   assert.ok(!generateBlock.includes('setFormData'),
     'the generation handler never writes to the product form');
-  assert.ok(generateBlock.includes('submitJob'),
-    'the generation handler submits the job that carries the draft');
+  assert.ok(generateBlock.includes('generateJob'),
+    'the generation handler starts the job that carries the draft');
 });
 
 test('the translation draft state is separate from the form state', () => {

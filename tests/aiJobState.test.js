@@ -283,7 +283,7 @@ test('a failed retry preserves the failed job and its draft', () => {
 /* ── Notifications ─────────────────────────────────────────────────────── */
 
 test('a notification advances the status and the stage', () => {
-  const state = applyJobNotification(createAiJobState(), {
+  const state = applyJobNotification(succeedAiJobSubmission(createAiJobState(), job()), {
     jobId: '11111111-1111-1111-1111-111111111111',
     status: 'Processing',
     stage: 'FetchingData',
