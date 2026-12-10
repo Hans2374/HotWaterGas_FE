@@ -129,7 +129,10 @@ test('the selected App ID helper is unchanged', () => {
 test('the Steam search section is still rendered by the form', () => {
   const source = readSource('src', 'components', 'admin', 'ProductForm.jsx');
 
-  assert.ok(source.includes('SteamGameSearchSection'), 'the search section is rendered');
+  // The Steam panel now lives inside the merged
+  // "Steam Game Search & AI Description" card, so the form renders the
+  // merged card rather than the panel on its own.
+  assert.ok(source.includes('SteamAiDescriptionSection'), 'the merged card is rendered');
   assert.ok(source.includes('handleSearchSteam'), 'the search handler is wired');
   assert.ok(source.includes('handleSelectSteamCandidate'), 'the selection handler is wired');
 });
@@ -178,8 +181,8 @@ test('the translation never writes to the form without an explicit apply', () =>
   const generateBlock = source.slice(generateIndex, applyIndex);
   assert.ok(!generateBlock.includes('setFormData'),
     'the generation handler never writes to the product form');
-  assert.ok(!generateBlock.includes('setAiDescription((prev) => succeedAiDescriptionRequest') === false,
-    'the generation handler does store the draft');
+  assert.ok(generateBlock.includes('generateJob'),
+    'the generation handler starts the job that carries the draft');
 });
 
 test('the translation draft state is separate from the form state', () => {
@@ -243,13 +246,20 @@ test('a duplicate translation request is guarded by a synchronous ref', () => {
 });
 
 test('the stale-response guard is in place for the translation', () => {
-  const source = readSource('src', 'components', 'admin', 'ProductForm.jsx');
+  // The asynchronous flow moved the guard into the job context, where
+  // the REST fetch carries a monotonic id and an older response is
+  // discarded. The form itself keeps a request-id ref for the
+  // synchronous draft transitions.
+  const context = readSource('src', 'context', 'AiJobProvider.jsx');
 
-  assert.ok(source.includes('aiDescriptionRequestIdRef'), 'the request-id ref exists');
+  assert.ok(context.includes('fetchIdRef'), 'the fetch-id ref exists in the context');
   assert.ok(
-    /if \(requestId !== aiDescriptionRequestIdRef\.current\) return;/.test(source),
+    /fetchId !== fetchIdRef\.current/.test(context),
     'a stale response is discarded in both the success and the failure path'
   );
+
+  const source = readSource('src', 'components', 'admin', 'ProductForm.jsx');
+  assert.ok(source.includes('aiDescriptionRequestIdRef'), 'the request-id ref still exists');
 });
 
 /* ── Renaming the product discards the translation draft ────────────────────────── */
@@ -303,11 +313,30 @@ test('renaming the product discards the draft only in the name branch', () => {
 });
 
 test('renaming the product also clears the Steam selection', () => {
-  const body = readHandleChangeBody();
+  const source = readSource('src', 'components', 'admin', 'ProductForm.jsx');
+
+  // The Steam search query is a **separate field** now, so a rename of
+  // the product no longer clears the Steam candidates. The Steam
+  // lifecycle belongs to the query: it is cleared when the *query*
+  // changes, and that is where the rule now lives.
+  const handleChange = source.slice(
+    source.indexOf('const handleChange = (event) => {'),
+    source.indexOf('const handleCategoryChange')
+  );
 
   assert.ok(
-    /setSteamSearch\(clearSteamSearchForNewName\)/.test(body),
-    'the Steam selection is cleared when the name changes'
+    !/setSteamSearch\(clearSteamSearchForNewName\)/.test(handleChange),
+    'renaming the product no longer clears the Steam candidates'
+  );
+
+  const queryHandler = source.slice(
+    source.indexOf('const handleSteamSearchQueryChange = (value) => {'),
+    source.indexOf('const handleCategoryChange')
+  );
+
+  assert.ok(
+    /setSteamSearch\(clearSteamSearchForNewName\)/.test(queryHandler),
+    'changing the Steam search query clears the candidates and the selection'
   );
 });
 

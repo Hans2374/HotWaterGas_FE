@@ -172,23 +172,41 @@ test('the empty result message is shown', () => {
   assert.match(html, /No matching games were found/, 'the message is shown');
 });
 
-test('the hint states that a Steam game selection is required', () => {
+test('the hint states that a Steam game must be selected', () => {
   const html = render({ hasSearched: false });
 
-  assert.match(html, /Steam game selection is required/i,
-    'the hint states that generation needs a selected Steam game');
+  assert.match(html, /Search Steam to select the game whose store description will be translated\./,
+    'the hint states that selecting a Steam game is what starts the flow');
   assert.ok(!/without a Steam game/i.test(html),
     'the hint does not claim generation works without a Steam game');
 });
 
-test('the selected candidate can be cleared', () => {
+test('the redundant search instruction is not rendered', () => {
+  const html = render({ hasSearched: false });
+
+  // The input's placeholder already explains the action, so the panel
+  // does not repeat it.
+  assert.ok(!/Enter a product name to search Steam/.test(html),
+    'the redundant instruction is not rendered');
+});
+
+test('the selected candidate is shown without a Clear control', () => {
   const html = render({
     candidates: [candidate],
     selectedCandidate: { appId: 620, name: 'Portal 2' },
     hasSearched: true
   });
 
-  assert.match(html, /Clear/, 'the clear control is labelled');
+  assert.match(html, /Selected Steam game/, 'the selected state is labelled');
+  assert.match(html, /App ID 620/, 'the App ID is shown');
+
+  // The results list is the single place the administrator selects *and*
+  // deselects a game, so the selected panel carries no Clear control of
+  // its own.
+  assert.ok(!/steam-selected-clear/.test(html),
+    'the clear control is not rendered');
+  assert.ok(!/>\s*Clear\s*</.test(html),
+    'no Clear button is rendered');
 });
 
 test('the Steam type is never rendered as a product type', () => {

@@ -5,7 +5,6 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
 import {
-  AI_DESCRIPTION_ENDPOINT,
   AI_DESCRIPTION_MAX_PRODUCT_NAME_LENGTH,
   AI_DESCRIPTION_MAX_STEAM_APP_ID,
   AI_DESCRIPTION_MIN_STEAM_APP_ID,
@@ -146,13 +145,32 @@ const readSource = (...segments) => {
 
 /* ── The endpoint ─────────────────────────────────────────────────────── */
 
-test('the endpoint is the .NET admin route', () => {
-  assert.equal(AI_DESCRIPTION_ENDPOINT, '/api/admin/products/generate-description',
-    'React calls the .NET backend only — never Steam and never Python');
+test('the synchronous translation route is retired', () => {
+  // The translation is now produced by an asynchronous backend job, so
+  // the old synchronous route is gone. The browser calls the job route
+  // instead — see `aiJobRequest.test.js`.
+  const source = readSource('src', 'utils', 'aiDescriptionRequest.js');
+
+  assert.ok(!source.includes('/api/admin/products/generate-description'),
+    'the retired synchronous route is no longer declared');
 });
 
-test('the service module never contacts Python, Steam or Ollama directly', () => {
-  const source = readSource('src', 'services', 'aiDescriptionService.js');
+test('the retired synchronous service module is gone', () => {
+  // The synchronous transport is removed. The job transport lives in
+  // `services/aiJobService.js`.
+  let exists = true;
+
+  try {
+    readSource('src', 'services', 'aiDescriptionService.js');
+  } catch {
+    exists = false;
+  }
+
+  assert.equal(exists, false, 'the synchronous service module is removed');
+});
+
+test('the job service calls only the .NET backend', () => {
+  const source = readSource('src', 'services', 'aiJobService.js');
 
   assert.ok(!source.includes('/internal/'), 'no internal Python route is contacted');
   assert.ok(!source.includes('store.steampowered.com'), 'no Steam URL is contacted');
@@ -160,11 +178,11 @@ test('the service module never contacts Python, Steam or Ollama directly', () =>
   assert.ok(source.includes('axiosClient'), 'the shared authenticated client is used');
 });
 
-test('the service posts the built body to the translation route', () => {
-  const source = readSource('src', 'services', 'aiDescriptionService.js');
+test('the job service posts the built body to the job route', () => {
+  const source = readSource('src', 'services', 'aiJobService.js');
 
-  assert.ok(source.includes('AI_DESCRIPTION_ENDPOINT'), 'the route constant is used');
-  assert.ok(source.includes('buildAiDescriptionRequest'), 'the request builder is used');
+  assert.ok(source.includes('AI_JOB_ENDPOINT'), 'the route constant is used');
+  assert.ok(source.includes('buildAiJobRequest'), 'the request builder is used');
   assert.ok(source.includes('axiosClient.post'), 'the request is a POST');
 });
 
@@ -512,6 +530,137 @@ test('applying preserves the requirements the response did not supply', () => {
   assert.equal(merged.minimum.notes, 'keep me', 'a note the response did not supply is preserved');
   assert.equal(merged.minimum.os, 'Windows 10 64-bit', 'a supplied value overwrites');
   assert.equal(merged.recommended.notes, '', 'an untouched field in the other tier is preserved');
+});
+
+/* ── The product name ───────────────────────────────────────────────────── */
+
+test('an empty product name is filled from the selected Steam title', () => {
+  const patch = buildAiDescriptionApplyPatch(fullTranslation, {
+    descriptionText: 'x',
+    currentProductName: '',
+    steamTitle: 'Aurora Echo'
+  });
+
+  assert.equal(patch.name, 'Aurora Echo',
+    'the blank product name is populated from the Steam title');
+});
+
+test('a whitespace-only product name is filled from the selected Steam title', () => {
+  const patch = buildAiDescriptionApplyPatch(fullTranslation, {
+    descriptionText: 'x',
+    currentProductName: '   \t  ',
+    steamTitle: 'Aurora Echo'
+  });
+
+  assert.equal(patch.name, 'Aurora Echo',
+    'a name that carries no visible text counts as empty');
+});
+
+test('a manually entered product name is preserved unchanged', () => {
+  const patch = buildAiDescriptionApplyPatch(fullTranslation, {
+    descriptionText: 'x',
+    currentProductName: 'Tên sản phẩm của tôi',
+    steamTitle: 'Aurora Echo'
+  });
+
+  assert.equal(patch.name, undefined,
+    'a name the administrator typed is never overwritten');
+});
+
+test('a manually entered product name is preserved even when it has surrounding spaces', () => {
+  const patch = buildAiDescriptionApplyPatch(fullTranslation, {
+    descriptionText: 'x',
+    currentProductName: '  My Product  ',
+    steamTitle: 'Aurora Echo'
+  });
+
+  // The name carries text, so it is left exactly as it is — the patch
+  // simply says nothing about it, and the form keeps its own value.
+  assert.equal(patch.name, undefined,
+    'the form keeps the administrator\'s own value, spaces included');
+});
+
+test('the selected Steam title is used, not the search query', () => {
+  // The search query is only the term that was typed to find the game.
+  // The title is the game's actual name, and it is the title that is
+  // applied.
+  const patch = buildAiDescriptionApplyPatch(fullTranslation, {
+    descriptionText: 'x',
+    currentProductName: '',
+    steamTitle: 'Aurora Echo'
+  });
+
+  assert.equal(patch.name, 'Aurora Echo',
+    'the Steam title is applied');
+  assert.ok(patch.name !== 'aurora echo',
+    'the title is applied exactly, not the query that was typed');
+});
+
+test('the Steam title is applied exactly as Steam reports it', () => {
+  const patch = buildAiDescriptionApplyPatch(fullTranslation, {
+    descriptionText: 'x',
+    currentProductName: '',
+    steamTitle: 'Aurora Echo: Special Edition'
+  });
+
+  assert.equal(patch.name, 'Aurora Echo: Special Edition',
+    'the exact title is preserved, punctuation included');
+});
+
+test('a missing Steam title leaves the product name unchanged', () => {
+  const patch = buildAiDescriptionApplyPatch(fullTranslation, {
+    descriptionText: 'x',
+    currentProductName: '',
+    steamTitle: ''
+  });
+
+  assert.equal(patch.name, undefined,
+    'nothing is written when no title is available');
+});
+
+test('a missing Steam title never clears an existing product name', () => {
+  const patch = buildAiDescriptionApplyPatch(fullTranslation, {
+    descriptionText: 'x',
+    currentProductName: 'My Product',
+    steamTitle: undefined
+  });
+
+  assert.equal(patch.name, undefined,
+    'the existing name is left exactly as it was');
+});
+
+test('a whitespace-only Steam title writes nothing', () => {
+  const patch = buildAiDescriptionApplyPatch(fullTranslation, {
+    descriptionText: 'x',
+    currentProductName: '',
+    steamTitle: '   '
+  });
+
+  assert.equal(patch.name, undefined,
+    'a blank title is not a title');
+});
+
+test('the product name is applied alongside every other field', () => {
+  const patch = buildAiDescriptionApplyPatch(fullTranslation, {
+    descriptionText: 'Edited text.',
+    platform: 'Windows, macOS, Linux',
+    currentProductName: '',
+    steamTitle: 'Aurora Echo'
+  });
+
+  assert.equal(patch.name, 'Aurora Echo', 'the product name is applied');
+  assert.equal(patch.description, 'Edited text.', 'the description is applied');
+  assert.equal(patch.platform, 'Windows, macOS, Linux', 'the platform is applied');
+  assert.equal(patch.releaseDate, '2024-01-15', 'the release date is applied');
+  assert.equal(patch.minimum.os, 'Windows 10 64-bit', 'the minimum requirements are applied');
+  assert.equal(patch.recommended.os, 'Windows 11 64-bit', 'the recommended requirements are applied');
+});
+
+test('the product name is not applied when no Steam title was supplied at all', () => {
+  const patch = buildAiDescriptionApplyPatch(fullTranslation, { descriptionText: 'x' });
+
+  assert.equal(patch.name, undefined,
+    'the apply never invents a product name');
 });
 
 /* ── Model metadata ───────────────────────────────────────────────────── */

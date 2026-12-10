@@ -3,7 +3,6 @@ import {
   Search,
   Loader2,
   Check,
-  X,
   AlertTriangle,
   Info,
   ImageOff
@@ -99,8 +98,9 @@ const CandidateRow = ({ candidate, isSelected, onSelect }) => {
  * @param {boolean} props.hasSearched           Whether a search has completed.
  * @param {Function} props.onSearch             Called when the button is pressed.
  * @param {Function} props.onSelect             Called with a candidate.
- * @param {Function} props.onClearSelection     Called to clear the selection.
  * @param {boolean} props.isDisabled            Whether the form is busy.
+ * @param {boolean} props.hideResults           Whether the results list must be
+ *   hidden — an AI generation is running, or a cancellation is pending.
  */
 export const SteamGameSearchSection = ({
   productName,
@@ -113,11 +113,124 @@ export const SteamGameSearchSection = ({
   hasSearched,
   onSearch,
   onSelect,
-  onClearSelection,
-  isDisabled
+  isDisabled,
+  /**
+   * Whether the results list is hidden.
+   *
+   * The list is hidden while an AI generation is active: it is the only
+   * control that changes the selected Steam game, and the selected game
+   * is the *source* of a running generation. Changing it mid-generation
+   * would be incoherent.
+   *
+   * The **selected candidate panel stays visible**. The administrator
+   * must still be able to see which game is the source of the running
+   * generation — that is exactly the information they need while it runs.
+   */
+  hideResults = false,
+  /**
+   * Whether this panel is rendered inside the merged
+   * "Steam Game Search & AI Description" card.
+   *
+   * When it is embedded, the panel drops its own card boundary and its
+   * own heading: the merged card owns the heading, and a second border
+   * inside the card would break the single-card silhouette the redesign
+   * asks for. The panel's *content* is unchanged either way.
+   */
+  embedded = false
 }) => {
   const trimmedName = typeof productName === 'string' ? productName.trim() : '';
   const hasCandidates = Array.isArray(candidates) && candidates.length > 0;
+
+  /**
+   * The search results and the selection.
+   *
+   * This is the panel's body, and it is shared by both renderings: the
+   * embedded panel and the standalone card show exactly the same states.
+   */
+  const body = (
+    <>
+      {/* ── Busy state ───────────────────────────────────────────────────── */}
+      {isSearching && (
+        <p className="steam-search-status" role="status" aria-live="polite">
+          <Loader2 size={14} className="ai-spin" aria-hidden="true" />
+          Searching the Steam Store...
+        </p>
+      )}
+
+      {/* ── Error ────────────────────────────────────────────────────────── */}
+      {errorMessage && !isSearching && (
+        <div className="steam-search-error" role="alert">
+          <AlertTriangle size={15} aria-hidden="true" />
+          <p className="steam-search-error-message">{errorMessage}</p>
+        </div>
+      )}
+
+      {/* ── Selected candidate ────────────────────────────────────────────
+          The panel stays visible while the results list is hidden: the
+          administrator must still be able to see which game is the
+          source of the running generation.
+
+          There is deliberately **no Clear control** here. The results
+          list is the single place the administrator selects *and*
+          deselects a game: clicking the selected result again clears
+          the selection. A second control for the same purpose would be
+          a redundant way to do one thing, and two ways to clear a
+          selection are two ways to disagree about what is selected. */}
+      {selectedCandidate && (
+        <div className="steam-selected">
+          <Check size={15} aria-hidden="true" />
+          <div className="steam-selected-body">
+            <span className="steam-selected-label">Selected Steam game</span>
+            <span className="steam-selected-name">{selectedCandidate.name}</span>
+            <span className="steam-selected-appid">App ID {selectedCandidate.appId}</span>
+          </div>
+        </div>
+      )}
+
+      {/* ── Candidates ────────────────────────────────────────────────────
+          The list is hidden while a generation is active. The
+          "no results" and "nothing selected yet" messages belong to the
+          list, so they are hidden with it — a message about a list that
+          is not on screen would be confusing. */}
+      {hasCandidates && !hideResults && (
+        <div className="steam-candidates" role="radiogroup" aria-label="Steam game candidates">
+          {candidates.map((candidate) => (
+            <CandidateRow
+              key={candidate.appId}
+              candidate={candidate}
+              isSelected={isSelectedCandidate(selectedCandidate, candidate)}
+              onSelect={onSelect}
+            />
+          ))}
+        </div>
+      )}
+
+      {/* ── Empty state ─────────────────────────────────────────────────── */}
+      {hasSearched && !isSearching && !errorMessage && !hasCandidates && !hideResults && (
+        <p className="steam-search-status">
+          <Info size={14} aria-hidden="true" />
+          {emptyMessage}
+        </p>
+      )}
+    </>
+  );
+
+  if (embedded) {
+    return (
+      <div className="steam-search-embedded">
+        {/* ── Controls ─────────────────────────────────────────────────────── */}
+        <div className="steam-search-controls">
+          {trimmedName && (
+            <span className="steam-search-query">
+              {`Searching for "${trimmedName}"`}
+            </span>
+          )}
+        </div>
+
+        {body}
+      </div>
+    );
+  }
 
   return (
     <section className="form-card steam-search-card">
@@ -127,8 +240,7 @@ export const SteamGameSearchSection = ({
           Steam Game Search
         </h3>
         <span className="steam-search-hint">
-          Search Steam to select the game whose store description and metadata will be used for
-          translation. Nothing is saved with the product.
+          Search Steam to select the game whose store description will be translated.
         </span>
       </div>
 
@@ -148,80 +260,14 @@ export const SteamGameSearchSection = ({
           {isSearching ? 'Searching...' : 'Search Steam'}
         </button>
 
-        <span className="steam-search-query">
-          {trimmedName
-            ? `Searching for "${trimmedName}"`
-            : 'Enter a product name to search Steam.'}
-        </span>
+        {trimmedName && (
+          <span className="steam-search-query">
+            {`Searching for "${trimmedName}"`}
+          </span>
+        )}
       </div>
 
-      {/* ── Busy state ───────────────────────────────────────────────────── */}
-      {isSearching && (
-        <p className="steam-search-status" role="status" aria-live="polite">
-          <Loader2 size={14} className="ai-spin" aria-hidden="true" />
-          Searching the Steam Store...
-        </p>
-      )}
-
-      {/* ── Error ────────────────────────────────────────────────────────── */}
-      {errorMessage && !isSearching && (
-        <div className="steam-search-error" role="alert">
-          <AlertTriangle size={15} aria-hidden="true" />
-          <p className="steam-search-error-message">{errorMessage}</p>
-        </div>
-      )}
-
-      {/* ── Selected candidate ──────────────────────────────────────────── */}
-      {selectedCandidate && (
-        <div className="steam-selected">
-          <Check size={15} aria-hidden="true" />
-          <div className="steam-selected-body">
-            <span className="steam-selected-label">Selected Steam game</span>
-            <span className="steam-selected-name">{selectedCandidate.name}</span>
-            <span className="steam-selected-appid">App ID {selectedCandidate.appId}</span>
-          </div>
-          <button
-            type="button"
-            className="steam-selected-clear"
-            onClick={onClearSelection}
-            disabled={isDisabled}
-          >
-            <X size={14} aria-hidden="true" />
-            Clear
-          </button>
-        </div>
-      )}
-
-      {/* ── Candidates ──────────────────────────────────────────────────── */}
-      {hasCandidates && (
-        <div className="steam-candidates" role="radiogroup" aria-label="Steam game candidates">
-          {candidates.map((candidate) => (
-            <CandidateRow
-              key={candidate.appId}
-              candidate={candidate}
-              isSelected={isSelectedCandidate(selectedCandidate, candidate)}
-              onSelect={onSelect}
-            />
-          ))}
-        </div>
-      )}
-
-      {/* ── Empty state ─────────────────────────────────────────────────── */}
-      {hasSearched && !isSearching && !errorMessage && !hasCandidates && (
-        <p className="steam-search-status">
-          <Info size={14} aria-hidden="true" />
-          {emptyMessage}
-        </p>
-      )}
-
-      {/* ── Nothing selected yet ────────────────────────────────────────── */}
-      {!hasSearched && !isSearching && !errorMessage && !selectedCandidate && (
-        <p className="steam-search-status">
-          <Info size={14} aria-hidden="true" />
-          A Steam game selection is required before generating a Vietnamese description. The
-          translation is made from the Steam store description, so select a candidate first.
-        </p>
-      )}
+      {body}
     </section>
   );
 };

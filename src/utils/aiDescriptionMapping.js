@@ -25,9 +25,11 @@
  *
  * ── Platforms stay a list ───────────────────────────────────────────────────
  * The response returns platform availability as a **list**. The
- * product form has a single platform string. The list is never joined
- * here: joining is a presentation decision made only when the
- * administrator explicitly applies a value.
+ * product form has a single platform string, so the list is joined with
+ * the form's own existing separator (", ") when the result is applied.
+ * Steam is the source of platform information, so the list is
+ * authoritative: it is joined automatically, and no administrator
+ * decision is involved.
  */
 
 /** The requirement fields the form models, in display order. */
@@ -250,8 +252,9 @@ export const extractAiDescriptionPlatformValues = (translation) => {
 /**
  * Join the platform list into the form's single string field.
  *
- * Only called on an explicit "apply". The separator is `", "`, matching
- * the form's own placeholder ("Windows, macOS, Linux").
+ * The separator is `", "`, matching the form's own placeholder
+ * ("Windows, macOS, Linux") and the value the form already stores.
+ * No platform is ever dropped, and no new delimiter is introduced.
  *
  * @param {string[]} values
  * @returns {string} The joined string, or '' for an empty list.
@@ -361,25 +364,51 @@ export const extractAiDescriptionModelMeta = (translation) => ({
  *     non-empty. An empty edited text is never applied, because that
  *     would erase a description for no reason.
  *   - The platform string is applied only when the translation actually
- *     carries platform values, and only when the administrator has
- *     chosen which value(s) to persist.
+ *     carries platform values. The caller resolves it from the
+ *     Steam-retrieved list, which is authoritative.
  *   - The release date is applied only when the response supplies one.
  *   - Each requirement field is applied only when the response supplies
  *     a value for it.
+ *   - The **product name** is applied only when the form's own name
+ *     field is empty and the selected Steam game carries a title. A name
+ *     the administrator has already typed is never overwritten.
  *   - No other form field is touched.
  *
- * The platform is passed in **already decided** by the caller. The
- * frontend never picks a platform by itself: the product form has a
- * single platform string, and silently choosing one of several would
- * discard real facts.
+ * The platform is passed in **already resolved** by the caller: the
+ * Steam-derived list is the source of truth, and the caller joins it
+ * with the form's own separator. A caller that supplies no platform
+ * leaves the form's platform field untouched.
+ *
+ * ── Why the product name is filled in at all ───────────────────────────────
+ * The Basic Information product name and the Steam title are different
+ * facts, and neither ever overwrites the other on its own. But the
+ * administrator selects a Steam game *for this product*, and the Steam
+ * title is the product's real name — so when the form's name is still
+ * blank, the apply is the natural moment to fill it in from the
+ * selection that was already made.
+ *
+ * The rule is deliberately one-directional and conservative:
+ *
+ *   * the form's name field is read, never written to, by this function;
+ *   * a **blank** name (empty or whitespace only) is filled from the
+ *     Steam title;
+ *   * a name that already carries text is left **exactly** as it is, so
+ *     a manually entered name is never lost;
+ *   * the Steam **title** is used — never the search query, which is
+ *     only the term that was typed to find the game.
  *
  * @param {object} translation The translation response.
  * @param {object} options
  * @param {string} options.descriptionText The administrator's edited text.
- * @param {string} [options.platform] The platform string to persist, already chosen.
+ * @param {string} [options.platform] The platform string to persist, already resolved.
+ * @param {string} [options.currentProductName] The form's current product name.
+ * @param {string} [options.steamTitle] The selected Steam game's exact title.
  * @returns {object} A sparse patch of form fields.
  */
-export const buildAiDescriptionApplyPatch = (translation, { descriptionText, platform } = {}) => {
+export const buildAiDescriptionApplyPatch = (
+  translation,
+  { descriptionText, platform, currentProductName, steamTitle } = {}
+) => {
   const patch = {};
 
   const text = typeof descriptionText === 'string'
@@ -391,6 +420,18 @@ export const buildAiDescriptionApplyPatch = (translation, { descriptionText, pla
 
   if (isSupplied(platform)) {
     patch.platform = platform.trim();
+  }
+
+  /* The product name. The form's own value decides whether it may be
+     filled: only a blank one is. A name that carries text is the
+     administrator's work and survives untouched. */
+  const existingName = typeof currentProductName === 'string'
+    ? currentProductName.trim()
+    : '';
+  const candidateTitle = typeof steamTitle === 'string' ? steamTitle.trim() : '';
+
+  if (existingName.length === 0 && candidateTitle.length > 0) {
+    patch.name = candidateTitle;
   }
 
   const releaseDate = extractAiDescriptionReleaseDate(translation);
