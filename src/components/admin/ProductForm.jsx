@@ -55,8 +55,8 @@ const createInitialErrors = () => ({
   name: '',
   description: '',
   price: '',
-  publisherId: '',
-  developerId: '',
+  publisherIds: '',
+  developerIds: '',
   platform: '',
   cardImage: '',
   categoryId: '',
@@ -94,6 +94,14 @@ const normalizeImageEntry = (image) => {
 
 const normalizeTagIds = (ids) => (Array.isArray(ids) ? ids.filter(Boolean) : []);
 
+/**
+ * Normalizes a multi-value selection to a de-duplicated array of ids.
+ * Used for PublisherIds / DeveloperIds so the request payload can never
+ * carry the same id twice.
+ */
+const normalizeIdList = (ids) =>
+  Array.from(new Set((Array.isArray(ids) ? ids : []).filter(Boolean)));
+
 const createInitialImagesData = (initialData) => {
   const rawImages = normalizeImageEntries(initialData?.images, initialData?.imageUrls);
 
@@ -120,8 +128,8 @@ const createInitialData = (initialData) => ({
   description: '',
   price: '',
   discountPercentage: '',
-  publisherId: '',
-  developerId: '',
+  publisherIds: [],
+  developerIds: [],
   releaseDate: '',
   platform: '',
   categoryId: '',
@@ -687,14 +695,24 @@ export const ProductForm = ({
     [categories, formData.categoryId]
   );
 
-  const selectedPublisher = useMemo(
-    () => publishers.find((publisher) => publisher.id === formData.publisherId) || null,
-    [publishers, formData.publisherId]
+  const selectedPublisherIds = useMemo(
+    () => normalizeIdList(formData.publisherIds),
+    [formData.publisherIds]
   );
 
-  const selectedDeveloper = useMemo(
-    () => developers.find((developer) => developer.id === formData.developerId) || null,
-    [developers, formData.developerId]
+  const selectedDeveloperIds = useMemo(
+    () => normalizeIdList(formData.developerIds),
+    [formData.developerIds]
+  );
+
+  const selectedPublishers = useMemo(
+    () => publishers.filter((publisher) => selectedPublisherIds.includes(publisher.id)),
+    [publishers, selectedPublisherIds]
+  );
+
+  const selectedDevelopers = useMemo(
+    () => developers.filter((developer) => selectedDeveloperIds.includes(developer.id)),
+    [developers, selectedDeveloperIds]
   );
 
   const filteredCategories = useMemo(() => {
@@ -988,12 +1006,23 @@ export const ProductForm = ({
     setTagSearchTerm('');
   };
 
-  const handleSelectPublisher = (publisherId) => {
-    setFormData((prev) => ({ ...prev, publisherId }));
-    setErrors((prev) => ({ ...prev, publisherId: '' }));
-    setIsPublisherMenuOpen(false);
-    setPublisherSearchTerm('');
+  /**
+   * Toggle one publisher in the multi-select.
+   * The menu stays open on purpose: the administrator usually picks
+   * several values in a row.
+   */
+  const handleTogglePublisher = (publisherId) => {
+    setFormData((prev) => {
+      const current = normalizeIdList(prev.publisherIds);
+      const next = current.includes(publisherId)
+        ? current.filter((id) => id !== publisherId)
+        : [...current, publisherId];
+      return { ...prev, publisherIds: next };
+    });
+    setErrors((prev) => ({ ...prev, publisherIds: '' }));
   };
+
+  const handleRemovePublisher = (publisherId) => handleTogglePublisher(publisherId);
 
   const handleTogglePublisherMenu = () => {
     setIsPublisherMenuOpen((prev) => !prev);
@@ -1003,12 +1032,21 @@ export const ProductForm = ({
     setPublisherSearchTerm('');
   };
 
-  const handleSelectDeveloper = (developerId) => {
-    setFormData((prev) => ({ ...prev, developerId }));
-    setErrors((prev) => ({ ...prev, developerId: '' }));
-    setIsDeveloperMenuOpen(false);
-    setDeveloperSearchTerm('');
+  /**
+   * Toggle one developer in the multi-select, keeping the menu open.
+   */
+  const handleToggleDeveloper = (developerId) => {
+    setFormData((prev) => {
+      const current = normalizeIdList(prev.developerIds);
+      const next = current.includes(developerId)
+        ? current.filter((id) => id !== developerId)
+        : [...current, developerId];
+      return { ...prev, developerIds: next };
+    });
+    setErrors((prev) => ({ ...prev, developerIds: '' }));
   };
+
+  const handleRemoveDeveloper = (developerId) => handleToggleDeveloper(developerId);
 
   const handleToggleDeveloperMenu = () => {
     setIsDeveloperMenuOpen((prev) => !prev);
@@ -1476,8 +1514,12 @@ export const ProductForm = ({
       }
     }
 
-    if (!formData.publisherId) nextErrors.publisherId = 'Publisher is required.';
-    if (!formData.developerId) nextErrors.developerId = 'Developer is required.';
+    if (normalizeIdList(formData.publisherIds).length === 0) {
+      nextErrors.publisherIds = 'At least one publisher is required.';
+    }
+    if (normalizeIdList(formData.developerIds).length === 0) {
+      nextErrors.developerIds = 'At least one developer is required.';
+    }
     if (!formData.platform.trim()) nextErrors.platform = 'Platform is required.';
 
     if (!formData.cardImage) nextErrors.cardImage = 'Product Card Image is required.';
@@ -1492,6 +1534,11 @@ export const ProductForm = ({
     if (!validate()) return;
 
     const tagIds = normalizeTagIds(formData.tagIds);
+    // The junction selections are authoritative. They are de-duplicated so
+    // the payload can never repeat an id, and the first selected entity is
+    // mirrored into the legacy scalar fields the backend still accepts.
+    const publisherIds = normalizeIdList(formData.publisherIds);
+    const developerIds = normalizeIdList(formData.developerIds);
     const discountPct = Number(formData.discountPercentage);
     const finalDiscountPercentage = formData.discountPercentage !== '' && !Number.isNaN(discountPct) && discountPct > 0
       ? discountPct
@@ -1519,8 +1566,12 @@ export const ProductForm = ({
       imageUrls: builtImages.map((item) => item.url),
       categoryId: formData.categoryId || null,
       tagIds,
-      publisherId: formData.publisherId || null,
-      developerId: formData.developerId || null,
+      publisherIds,
+      developerIds,
+      // Legacy scalars, kept for backward compatibility only. The backend
+      // derives its own representative value from the id arrays.
+      publisherId: publisherIds[0] || null,
+      developerId: developerIds[0] || null,
       metadata: {
         releaseDate: formData.releaseDate || null,
         platform: formData.platform.trim()
@@ -2077,25 +2128,28 @@ export const ProductForm = ({
           <div className="form-field">
             <label className="input-label" htmlFor="field-publisher-search">Publisher</label>
             <div
-              className={`search-select ${errors.publisherId ? 'error' : ''} ${isPublisherMenuOpen ? 'open' : ''}`}
+              className={`search-select multi ${errors.publisherIds ? 'error' : ''} ${isPublisherMenuOpen ? 'open' : ''}`}
               ref={publisherMenuRef}
             >
               <button
                 type="button"
                 id="field-publisher-search"
-                className="search-select-trigger"
+                className="search-select-trigger multi"
                 onClick={handleTogglePublisherMenu}
                 disabled={isSubmitting || isLookupLoading}
                 aria-expanded={isPublisherMenuOpen}
+                aria-haspopup="listbox"
               >
-                <span className={`search-select-trigger-text ${selectedPublisher ? '' : 'placeholder'}`}>
-                  {selectedPublisher?.name || 'Select publisher'}
+                <span className={`search-select-trigger-text ${selectedPublishers.length > 0 ? '' : 'placeholder'}`}>
+                  {selectedPublishers.length > 0
+                    ? `${selectedPublishers.length} publisher${selectedPublishers.length > 1 ? 's' : ''} selected`
+                    : 'Select publishers'}
                 </span>
                 <ChevronDown size={16} className="search-select-trigger-icon" />
               </button>
 
               {isPublisherMenuOpen && (
-                <div className="search-select-menu" role="listbox">
+                <div className="search-select-menu">
                   <div className="search-select-search">
                     <Search size={14} className="search-select-search-icon" />
                     <input
@@ -2108,27 +2162,22 @@ export const ProductForm = ({
                     />
                   </div>
 
-                  <div className="search-select-options">
-                    <button
-                      type="button"
-                      className={`search-select-option ${!formData.publisherId ? 'selected' : ''}`}
-                      onClick={() => handleSelectPublisher('')}
-                    >
-                      <span>Unassigned</span>
-                      {!formData.publisherId && <Check size={14} className="search-select-check" />}
-                    </button>
-
+                  <div className="search-select-options" role="listbox" aria-multiselectable="true">
                     {filteredPublishers.map((publisher) => {
-                      const selected = formData.publisherId === publisher.id;
+                      const selected = selectedPublisherIds.includes(publisher.id);
                       return (
                         <button
                           key={publisher.id}
                           type="button"
+                          role="option"
+                          aria-selected={selected}
                           className={`search-select-option ${selected ? 'selected' : ''}`}
-                          onClick={() => handleSelectPublisher(publisher.id)}
+                          onClick={() => handleTogglePublisher(publisher.id)}
                         >
+                          <span className="search-select-option-checkbox" aria-hidden="true">
+                            {selected && <Check size={12} />}
+                          </span>
                           <span>{publisher.name}</span>
-                          {selected && <Check size={14} className="search-select-check" />}
                         </button>
                       );
                     })}
@@ -2140,31 +2189,54 @@ export const ProductForm = ({
                 </div>
               )}
             </div>
-            {errors.publisherId && <span className="input-error-message">{errors.publisherId}</span>}
+
+            {selectedPublishers.length > 0 ? (
+              <div className="selected-tags-chips">
+                {selectedPublishers.map((publisher) => (
+                  <button
+                    key={publisher.id}
+                    type="button"
+                    className="selected-tag-chip"
+                    onClick={() => handleRemovePublisher(publisher.id)}
+                    disabled={isSubmitting}
+                    title={`Remove ${publisher.name}`}
+                  >
+                    <span>{publisher.name}</span>
+                    <X size={12} />
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <span className="input-hint">No publishers selected.</span>
+            )}
+            {errors.publisherIds && <span className="input-error-message">{errors.publisherIds}</span>}
           </div>
 
           <div className="form-field">
             <label className="input-label" htmlFor="field-developer-search">Developer</label>
             <div
-              className={`search-select ${errors.developerId ? 'error' : ''} ${isDeveloperMenuOpen ? 'open' : ''}`}
+              className={`search-select multi ${errors.developerIds ? 'error' : ''} ${isDeveloperMenuOpen ? 'open' : ''}`}
               ref={developerMenuRef}
             >
               <button
                 type="button"
                 id="field-developer-search"
-                className="search-select-trigger"
+                className="search-select-trigger multi"
                 onClick={handleToggleDeveloperMenu}
                 disabled={isSubmitting || isLookupLoading}
                 aria-expanded={isDeveloperMenuOpen}
+                aria-haspopup="listbox"
               >
-                <span className={`search-select-trigger-text ${selectedDeveloper ? '' : 'placeholder'}`}>
-                  {selectedDeveloper?.name || 'Select developer'}
+                <span className={`search-select-trigger-text ${selectedDevelopers.length > 0 ? '' : 'placeholder'}`}>
+                  {selectedDevelopers.length > 0
+                    ? `${selectedDevelopers.length} developer${selectedDevelopers.length > 1 ? 's' : ''} selected`
+                    : 'Select developers'}
                 </span>
                 <ChevronDown size={16} className="search-select-trigger-icon" />
               </button>
 
               {isDeveloperMenuOpen && (
-                <div className="search-select-menu" role="listbox">
+                <div className="search-select-menu">
                   <div className="search-select-search">
                     <Search size={14} className="search-select-search-icon" />
                     <input
@@ -2177,27 +2249,22 @@ export const ProductForm = ({
                     />
                   </div>
 
-                  <div className="search-select-options">
-                    <button
-                      type="button"
-                      className={`search-select-option ${!formData.developerId ? 'selected' : ''}`}
-                      onClick={() => handleSelectDeveloper('')}
-                    >
-                      <span>Unassigned</span>
-                      {!formData.developerId && <Check size={14} className="search-select-check" />}
-                    </button>
-
+                  <div className="search-select-options" role="listbox" aria-multiselectable="true">
                     {filteredDevelopers.map((developer) => {
-                      const selected = formData.developerId === developer.id;
+                      const selected = selectedDeveloperIds.includes(developer.id);
                       return (
                         <button
                           key={developer.id}
                           type="button"
+                          role="option"
+                          aria-selected={selected}
                           className={`search-select-option ${selected ? 'selected' : ''}`}
-                          onClick={() => handleSelectDeveloper(developer.id)}
+                          onClick={() => handleToggleDeveloper(developer.id)}
                         >
+                          <span className="search-select-option-checkbox" aria-hidden="true">
+                            {selected && <Check size={12} />}
+                          </span>
                           <span>{developer.name}</span>
-                          {selected && <Check size={14} className="search-select-check" />}
                         </button>
                       );
                     })}
@@ -2209,7 +2276,27 @@ export const ProductForm = ({
                 </div>
               )}
             </div>
-            {errors.developerId && <span className="input-error-message">{errors.developerId}</span>}
+
+            {selectedDevelopers.length > 0 ? (
+              <div className="selected-tags-chips">
+                {selectedDevelopers.map((developer) => (
+                  <button
+                    key={developer.id}
+                    type="button"
+                    className="selected-tag-chip"
+                    onClick={() => handleRemoveDeveloper(developer.id)}
+                    disabled={isSubmitting}
+                    title={`Remove ${developer.name}`}
+                  >
+                    <span>{developer.name}</span>
+                    <X size={12} />
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <span className="input-hint">No developers selected.</span>
+            )}
+            {errors.developerIds && <span className="input-error-message">{errors.developerIds}</span>}
           </div>
 
           <div className="form-field">
