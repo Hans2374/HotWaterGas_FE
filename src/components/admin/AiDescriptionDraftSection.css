@@ -1,0 +1,365 @@
+/* ============================================
+   AI Description Translation Section — Dark Theme
+   ============================================ */
+
+.ai-description-draft-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+/* ── Requirements ───────────────────────────────────────── */
+
+.ai-description-req-tier {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.ai-description-req-tier-title {
+  margin: 0;
+  color: var(--cat-text-secondary, #C9D1D9);
+  font-size: 11.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.ai-description-req-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin: 0;
+}
+
+.ai-description-req-row {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+}
+
+.ai-description-req-label {
+  flex: 0 0 74px;
+  color: var(--cat-text-muted, #8B949E);
+  font-size: 11.5px;
+}
+
+.ai-description-req-value {
+  margin: 0;
+  color: var(--cat-text-primary, #F3F4F6);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.ai-description-unknown {
+  color: var(--cat-text-muted, #8B949E);
+  font-style: italic;
+}
+
+/* ── Regenerate confirmation ─────────────────────────────── */
+
+.ai-description-confirm {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 11px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(251, 191, 36, 0.4);
+  background: rgba(251, 191, 36, 0.07);
+  color: #FCD34D;
+}
+
+.ai-description-confirm-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ai-description-confirm-title {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.ai-description-confirm-text {
+  margin: 0;
+  color: var(--cat-text-secondary, #C9D1D9);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.ai-description-confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+/* The destructive variant of the confirmation, used by the permanent
+   discard. It matches the destructive button treatment, so the
+   confirmed action and its button look the same. */
+.ai-description-confirm-danger {
+  border-color: rgba(220, 38, 38, 0.45);
+  background: rgba(220, 38, 38, 0.08);
+  color: #FCA5A5;
+}
+
+/* ============================================
+   Shared AI description draft panel styles
+   ============================================ */
+
+/* ── Header ─────────────────────────────────────────────── */
+
+.ai-draft-header {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ai-draft-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0;
+}
+
+.ai-draft-hint {
+  color: var(--cat-text-muted, #8B949E);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+/* ── Controls ──────────────────────────────────────────── */
+
+.ai-draft-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+/* The read-only note shown when the draft editor cannot accept input. */
+.ai-draft-readonly-note {
+  color: #FCD34D;
+}
+
+/* The hint that explains the difference between the two "again"
+   controls. It is deliberately plain text next to the buttons, so the
+   administrator never has to guess which control does what. */
+.ai-draft-action-hint {
+  align-items: flex-start;
+  color: var(--cat-text-secondary, #C9D1D9);
+}
+
+.ai-draft-action-hint strong {
+  color: var(--cat-text-primary, #F3F4F6);
+  font-weight: 600;
+}
+
+/* The destructive Discard control uses the shared destructive button
+   treatment, so it can never be confused with the neutral Cancel
+   control. */
+.ai-description-draft-card .btn-danger {
+  background-color: #dc2626;
+  color: #ffffff;
+  border-color: #dc2626;
+}
+
+.ai-description-draft-card .btn-danger:hover:not(:disabled) {
+  background-color: #b91c1c;
+  border-color: #b91c1c;
+}
+
+.ai-draft-apply-row {
+  padding-top: 4px;
+  border-top: 1px solid var(--cat-border-surface, rgba(255, 255, 255, 0.13));
+  margin-top: 2px;
+}
+
+/* The Apply control is the section's primary action: it keeps the
+   yellow primary-button background and its prominence, and its label is
+   black so it stays legible on that yellow.
+
+   The rule needs two classes to win the cascade. The shared
+   `.btn-primary` rule sets `color: #fff`, and the admin pages carry
+   their own **bare** `.btn-primary { color: #fff }` rules (see
+   `AdminCategoriesPage.css` and `AdminTagsPage.css`). Those rules are
+   unscoped, so they match this button too, and they are declared after
+   this stylesheet — which means a single-class rule here loses to them
+   on equal specificity and the label renders white on the yellow
+   background, which is the illegible pairing this rule exists to
+   prevent.
+
+   Two classes make this selector's specificity 0-2-0, which beats a
+   single-class rule regardless of order. The element already carries
+   both of them, so the markup does not have to change. */
+.ai-draft-apply-button.ai-draft-apply-button,
+.ai-draft-apply-button.ai-draft-apply-button:hover:not(:disabled) {
+  color: #000000;
+}
+
+/* ── Status & errors ───────────────────────────────────── */
+
+.ai-draft-status {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0;
+  color: var(--cat-text-muted, #8B949E);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.ai-draft-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(248, 113, 113, 0.35);
+  background: rgba(248, 113, 113, 0.08);
+  color: #FCA5A5;
+}
+
+.ai-draft-error-message {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.5;
+}
+
+.ai-draft-error-detail {
+  margin: 4px 0 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--cat-text-secondary, #C9D1D9);
+}
+
+/* ── Draft body ────────────────────────────────────────── */
+
+.ai-draft-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.ai-draft-textarea {
+  min-height: 140px;
+}
+
+/* ── Review blocks ─────────────────────────────────────── */
+
+.ai-review-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 11px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--cat-border-surface, rgba(255, 255, 255, 0.13));
+  background: rgba(255, 255, 255, 0.02);
+}
+
+/* ── The grouped Steam details ─────────────────────────────────────── */
+
+/* One group for the facts that share a source, instead of one bordered
+   panel per fact. The border is drawn once, around the group. */
+.ai-review-group {
+  gap: 10px;
+}
+
+.ai-review-item {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.ai-review-item-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--cat-text-secondary, #C9D1D9);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.ai-review-item-value {
+  color: var(--cat-text-primary, #F3F4F6);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.ai-review-item-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ai-review-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  color: var(--cat-text-primary, #F3F4F6);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.ai-review-note {
+  margin: 0;
+  color: var(--cat-text-muted, #8B949E);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+/* ── Chips ─────────────────────────────────────────────── */
+
+.ai-chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ai-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--cat-border-surface, rgba(255, 255, 255, 0.13));
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--cat-text-secondary, #C9D1D9);
+  font-size: 11.5px;
+}
+
+/* ── Model meta ────────────────────────────────────────── */
+
+.ai-draft-model {
+  margin: 0;
+  color: var(--cat-text-muted, #8B949E);
+  font-size: 11px;
+}
+
+/* ── Spinner ───────────────────────────────────────────── */
+
+.ai-spin {
+  animation: ai-draft-spin 1s linear infinite;
+}
+
+@keyframes ai-draft-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ai-spin {
+    animation: none;
+  }
+}

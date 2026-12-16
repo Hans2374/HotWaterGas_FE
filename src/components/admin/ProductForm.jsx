@@ -1,16 +1,62 @@
 import React, { useEffect, useMemo, useState, useRef, useCallback } from 'react';
 import { Plus, X, GripVertical, Image as ImageIcon, Layout, Flag, Images, Search, ChevronDown, Check, Upload } from 'lucide-react';
+import { toast } from 'sonner';
 import { getCategories, getTags, uploadProductImage, uploadBulkProductImages } from '../../services/productService';
 import { getPublishers } from '../../services/publisherService';
 import { getDevelopers } from '../../services/developerService';
+import { searchSteamGames } from '../../services/steamSearchService';
+import {
+  buildAiDescriptionApplyPatch,
+  mergeAiDescriptionRequirements
+} from '../../utils/aiDescriptionMapping';
+import {
+  cancelAiDescriptionDiscardConfirmation,
+  cancelAiDescriptionReplaceConfirmation,
+  confirmAiDescriptionDiscard,
+  confirmAiDescriptionReplace,
+  createAiDescriptionState,
+  discardAiDescription,
+  editAiDescriptionText,
+  requestAiDescriptionDiscardConfirmation,
+  requestAiDescriptionReplaceConfirmation
+} from '../../utils/aiDescriptionState';
+import {
+  AI_JOB_OPERATION_TYPES,
+  validateAiJobRequest
+} from '../../utils/aiJobRequest';
+import {
+  canEditAiJobDraft,
+  canSubmitAiJob,
+  hasEditedAiJobDraft,
+  isAiJobDraftApplicableToProduct,
+  readAiJobProductName,
+  resolveAiJobGenerationButton,
+  shouldHideSteamSearchResults
+} from '../../utils/aiJobState';
+import { useAiJobs } from '../../hooks/useAiJobs';
+import {
+  canSearchSteam,
+  selectedAppId
+} from '../../utils/steamSearchRequest';
+import {
+  clearSteamSearchForNewName,
+  createSteamSearchState,
+  failSteamSearch,
+  isStaleSteamResponse,
+  resetSteamSearch,
+  startSteamSearch,
+  succeedSteamSearch,
+  toggleSteamCandidate
+} from '../../utils/steamSearchState';
+import { SteamAiDescriptionSection } from './SteamAiDescriptionSection';
 import './ProductForm.css';
 
 const createInitialErrors = () => ({
   name: '',
   description: '',
   price: '',
-  publisherId: '',
-  developerId: '',
+  publisherIds: '',
+  developerIds: '',
   platform: '',
   cardImage: '',
   categoryId: '',
@@ -48,6 +94,14 @@ const normalizeImageEntry = (image) => {
 
 const normalizeTagIds = (ids) => (Array.isArray(ids) ? ids.filter(Boolean) : []);
 
+/**
+ * Normalizes a multi-value selection to a de-duplicated array of ids.
+ * Used for PublisherIds / DeveloperIds so the request payload can never
+ * carry the same id twice.
+ */
+const normalizeIdList = (ids) =>
+  Array.from(new Set((Array.isArray(ids) ? ids : []).filter(Boolean)));
+
 const createInitialImagesData = (initialData) => {
   const rawImages = normalizeImageEntries(initialData?.images, initialData?.imageUrls);
 
@@ -74,8 +128,8 @@ const createInitialData = (initialData) => ({
   description: '',
   price: '',
   discountPercentage: '',
-  publisherId: '',
-  developerId: '',
+  publisherIds: [],
+  developerIds: [],
   releaseDate: '',
   platform: '',
   categoryId: '',
@@ -232,7 +286,9 @@ export const ProductForm = ({
   initialData,
   onSubmit,
   onCancel,
-  isSubmitting = false
+  isSubmitting = false,
+  operationType = AI_JOB_OPERATION_TYPES.Create,
+  productId = null
 }) => {
   const [formData, setFormData] = useState(createInitialData(initialData));
   const [errors, setErrors] = useState(createInitialErrors());
@@ -262,6 +318,357 @@ export const ProductForm = ({
   const [publisherSearchTerm, setPublisherSearchTerm] = useState('');
   const [isDeveloperMenuOpen, setIsDeveloperMenuOpen] = useState(false);
   const [developerSearchTerm, setDeveloperSearchTerm] = useState('');
+
+  // ── AI translation draft state ─────────────────────────────────────────
+  // A *translation*, held apart from `formData`. It reaches the product
+  // form only through an explicit Apply.
+  //
+  // The transitions live in `utils/aiDescriptionState.js` as pure
+  // functions, so the lifecycle rules are verifiable without a DOM.
+  const [aiDescription, setAiDescription] = useState(createAiDescriptionState);
+  // Monotonic request id. A response whose id is not the latest one is
+  // discarded, so a slow translation can never overwrite a newer draft,
+  // and a response for a previous product name or Steam selection can
+  // never replace the current draft.
+  const aiDescriptionRequestIdRef = useRef(0);
+  // A synchronous in-flight flag. It closes the window in which two
+  // clicks in the same tick would both issue a request: React has not
+  // re-rendered yet, so the state flag would still read `false`.
+  const aiDescriptionInFlightRef = useRef(false);
+
+  // ── The asynchronous generation job ────────────────────────────────────
+  // The generation is asynchronous: the browser submits a job and the
+  // backend performs the generation later. The job state, the SignalR
+  // connection, the REST reconciliation and the debounced draft
+  // auto-save all live in the admin-scoped `AiJobContext`.
+  const jobContext = useAiJobs();
+
+  const {
+    status: jobStatus,    stage: jobStage,
+    progressMessage: jobProgressMessage,
+    attemptCount: jobAttemptCount,
+    cancelRequested: jobCancelRequested,
+    lastSuccessfulTranslation: jobLastSuccessfulTranslation,
+    nextAttemptAt: jobNextAttemptAt,
+    errorCode: jobErrorCode,
+    errorMessage: jobErrorMessage,
+    error: jobError,
+    translation: jobTranslation,
+    editedDraft: jobEditedDraft,
+    draftSaveState,
+    draftSaveExhausted,
+    isSubmitting: isJobSubmitting,
+    isCancelling: isJobCancelling,
+    isDiscardingDraft: isJobDiscardingDraft,
+    discardError: jobDiscardError,
+    // The job's own identity. The context spreads the job state, so it
+    // already carries the job's `operationType` and `productId`. They are
+    // aliased here because the form has props of the same name, and the
+    // two meanings must never be confused: the **props** describe the
+    // product being edited, the **job's** describe the product the job
+    // was created for.
+    operationType: jobOperationType,
+    productId: jobProductId,
+    cancelJob,
+    generateJob,
+    editDraft,
+    discardDraft,
+    discardDraftPermanently,
+    invalidateApplicability
+  } = jobContext;
+
+  /**
+   * Whether the job's draft belongs to **this** product.
+   *
+   * ── Why this check exists ────────────────────────────────────────────────
+   * The `AiJobProvider` is mounted once around the admin `Outlet`, so
+   * the job context is shared across every admin page and it survives
+   * product navigation. The provider also restores the Admin's most
+   * recent job on mount — and it deliberately restores a `Completed`
+   * one, because that job may carry a persisted draft.
+   *
+   * The consequence is that the job on screen can describe a
+   * **different** product from the one the form is editing. Applying
+   * such a draft writes the other product's description — and, when the
+   * name field is blank, the other product's Steam title — into this
+   * product's form. That is a data-integrity defect.
+   *
+   * The rule itself lives in `utils/aiJobState.js` as the pure
+   * predicate `isAiJobDraftApplicableToProduct`, so it is verifiable
+   * without a DOM.
+   */
+  const jobDraftAppliesToThisProduct = isAiJobDraftApplicableToProduct(
+    { operationType: jobOperationType, productId: jobProductId },
+    productId,
+    operationType
+  );
+
+  /**
+   * The draft the panel shows.
+   *
+   * The job's draft is authoritative once the job has produced a
+   * result. Before that — while the job is queued or processing — the
+   * legacy translation state holds the draft, so the panel keeps
+   * rendering it.
+   *
+   * ── The product scope ───────────────────────────────────────────────────
+   * A draft that belongs to a **different** product is not shown at
+   * all. It is not "shown but not applicable": it is not shown, because
+   * rendering another product's translation inside this product's form
+   * is itself the confusion the check exists to prevent.
+   *
+   * The job itself is **not** touched by this. The job keeps its
+   * identity, its status and its saved server-side draft, and the
+   * administrator can still cancel it or retry it. Only the *applicability
+   * of its result to this form* is withdrawn.
+   */
+  const hasJobResult = Boolean(jobTranslation) && jobDraftAppliesToThisProduct;
+  const panelTranslation = hasJobResult ? jobTranslation : aiDescription.translation;
+  const panelDraftText = hasJobResult ? jobEditedDraft : aiDescription.text;
+
+  /**
+   * Whether the administrator has edited the draft.
+   *
+   * The comparison is against the *generated* text, so an edit that
+   * happens to restore the original text is not reported as an edit.
+   *
+   * ── One implementation ──────────────────────────────────────────────────
+   * The predicate is the **shared** `hasEditedAiJobDraft` from
+   * `utils/aiJobState.js`, not a second copy of it. It is the predicate
+   * that decides whether the administrator's edits are real work — the
+   * predicate behind the "replace your edited translation?"
+   * confirmation, i.e. the guard against silently destroying work. The
+   * implementation that runs in the browser therefore has to be the one
+   * the test suite exercises.
+   *
+   * The shared predicate also settles the **empty-draft** case: an empty
+   * draft is never an edit. The previous inline copy compared `''`
+   * against the generated text and therefore reported an empty draft as
+   * "edited" whenever a translation existed — which raised a spurious
+   * confirmation dialog for a draft nobody had touched.
+   */
+  const hasEditedDraft = hasJobResult
+    ? hasEditedAiJobDraft({ editedDraft: jobEditedDraft, translation: jobTranslation })
+    : hasEditedAiJobDraft({
+      editedDraft: aiDescription.text,
+      translation: aiDescription.translation
+    });
+
+  /**
+   * Whether the draft editor may accept input.
+   *
+   * The backend refuses a draft save for a job that is not `Completed`,
+   * so a `Failed` or `Cancelled` job's draft can never be persisted.
+   * The editor is therefore read-only in those states: silently
+   * accepting text that could never be saved would be the worst
+   * possible outcome.
+   *
+   * A `Completed` job keeps the normal editing and the debounced
+   * auto-save.
+   */
+  const isDraftEditable = canEditAiJobDraft({
+    jobId: jobContext.jobId,
+    status: jobStatus
+  });
+
+  /**
+   * Whether a new job may be submitted.
+   *
+   * The rule is the backend's own one-active-job rule, plus the
+   * unacknowledged-cancellation window: a cancel-requested processing
+   * job still holds the upstream request, so the Generate control stays
+   * disabled until the cancellation is confirmed terminal.
+   */
+  const canGenerate = canSubmitAiJob({
+    status: jobStatus,
+    isCancelling: isJobCancelling,
+    cancelRequested: jobCancelRequested
+  }) && !isJobSubmitting;
+
+  /**
+   * The single generation control's derived label.
+   *
+   * The label is derived from the **actual** translation and job
+   * lifecycle state, never from the latest job's status alone:
+   *
+   *   * no successful translation; idle → "Generate Translation";
+   *   * a successful translation exists → "Regenerate Translation";
+   *   * a generation running → "Translating...";
+   *   * a cancellation pending → "Cancelling...";
+   *   * a first generation that failed or was cancelled → "Generate
+   *     Translation" (nothing succeeded, so there is nothing to
+   *     replace);
+   *   * a regeneration that failed or was cancelled → "Regenerate
+   *     Translation" (the previous successful translation survives).
+   *
+   * The remembered `lastSuccessfulTranslation` is what makes the last
+   * two cases distinguishable from each other.
+   */
+  const generationButton = resolveAiJobGenerationButton({
+    status: jobStatus,
+    cancelRequested: jobCancelRequested,
+    translation: jobTranslation,
+    lastSuccessfulTranslation: jobLastSuccessfulTranslation
+  });
+
+  /**
+   * Whether the Steam search results list is hidden.
+   *
+   * The list is the only control that changes the **selected Steam
+   * game**, and the selected game is the *source* of a running
+   * generation. Changing it while a generation is in flight would be
+   * incoherent, so the list is hidden for the duration of the operation.
+   *
+   * The visibility is **derived from the actual job lifecycle state** —
+   * never from a timeout. A pending cancellation is still an active
+   * operation: the upstream request is still in flight, so the list
+   * stays hidden until the backend confirms a terminal state.
+   *
+   * A terminal state — `Completed`, `Failed` or `Cancelled` — restores
+   * the list in every case, including the two where there is no
+   * successful draft: the administrator may well want to pick a
+   * different game and try again.
+   */
+  const hideSteamResults = shouldHideSteamSearchResults({
+    status: jobStatus,
+    cancelRequested: jobCancelRequested,
+    isCancelling: isJobCancelling
+  });
+
+  /**
+   * The Steam game the **draft** was generated from.
+   *
+   * The job recorded the App ID of the game it was generated for, and
+   * that never changes afterwards. The App ID is the authoritative
+   * association: it is the one field the backend always records from the
+   * request, for every operation type.
+   *
+   * The **title** travels with the draft itself. The backend stamps the
+   * product name into the draft's own persisted payload when the
+   * generation succeeds, so the title is read from the draft rather
+   * than from the browser's transient selection — which is empty after a
+   * refresh, a navigation, or a logout and a later login.
+   *
+   * The values that depend on the *selection* are derived further down,
+   * once the Steam search state has been declared.
+   */
+  const draftSourceAppId = hasJobResult ? jobContext.steamAppId : null;
+
+  /**
+   * The product name the draft was generated for.
+   *
+   * It is read from the **draft's own payload**, so it is the name that
+   * belongs to the translated description on screen. It is never taken
+   * from the current Steam selection, so changing — or clearing — the
+   * selection cannot change which game the draft describes.
+   *
+   * A draft persisted before the name was stored carries none, and the
+   * name is then simply unknown — it is never invented.
+   */
+  const draftProductName = hasJobResult
+    ? readAiJobProductName(jobTranslation)
+    : '';
+
+  // ── Steam game search state ──────────────────────────────────────────
+  // The selected Steam candidate is deliberately held outside
+  // `formData`, so it can never reach the product payload and can never
+  // be written to the product database. It is transient request context
+  // for the AI translation endpoint only.
+  //
+  // The transitions live in `utils/steamSearchState.js` as pure
+  // functions, so the lifecycle rules are verifiable without a DOM.
+  const [steamSearch, setSteamSearch] = useState(createSteamSearchState);
+  // Monotonic request id. A response whose id is not the latest one is
+  // discarded, so a slow search can never overwrite newer results.
+  const steamSearchRequestIdRef = useRef(0);
+
+  /**
+   * Whether the currently selected candidate is the draft's source game.
+   *
+   * It is derived **after** the Steam search state is declared, because
+   * it reads the current selection.
+   */
+  const draftSelectionIsSource = Boolean(
+    hasJobResult
+    && steamSearch.selected
+    && Number(steamSearch.selected.appId) === Number(draftSourceAppId)
+  );
+
+  /**
+   * The draft's source-game title, when it is known.
+   *
+   * It is the name the **draft itself** carries — the one the backend
+   * stamped into the draft's persisted payload when the generation
+   * succeeded. It therefore survives a refresh, a navigation, and a
+   * logout and a later login, and it always belongs to the translated
+   * description that is on screen.
+   *
+   * When the draft carries no name — a legacy draft persisted before
+   * the name was stored — the title is unknown and it is left blank
+   * rather than invented.
+   */
+  const draftSourceName = draftProductName;
+
+  /**
+   * Whether the current selection differs from the draft's source game.
+   *
+   * It is true only when a game is currently selected and it is not the
+   * draft's source game. The panel then says so explicitly.
+   */
+  const draftSourceDiffersFromSelection = Boolean(
+    hasJobResult
+    && steamSearch.selected
+    && !draftSelectionIsSource
+  );
+
+  // ── The Steam search query ────────────────────────────────────────────
+  //
+  // The query is held **apart from `formData`**, and it is deliberately
+  // *not* the product's name.
+  //
+  // The page carries two product-name inputs:
+  //
+  //   * `Product Name (Search)` — this value. It is only the term typed
+  //     into the Steam search, and it never reaches the product payload.
+  //   * `Product Name (Basic Information)` — `formData.name`. It is the
+  //     product's actual name.
+  //
+  // The two are **not** synchronised. The query is a request term for
+  // Steam, while the product name is a fact about the product: Steam
+  // titles and storefront names routinely differ, and copying one into
+  // the other would silently rename the product. So typing in one never
+  // writes into the other.
+  const [steamSearchQuery, setSteamSearchQuery] = useState('');
+
+  /**
+   * The product-name context sent with an AI generation job.
+   *
+   * The AI job's product name is **not** the product's own name: the
+   * backend uses it as the *identity context* for the Steam title it
+   * fetched, and the worker compares it against that title. The Steam
+   * search query is therefore the right context, because it is the term
+   * that produced the selected candidate.
+   *
+   * The candidate's own title is preferred when it is available, because
+   * it is exactly the title the backend will compare against; the query
+   * is the fallback for the case where the candidate does not carry a
+   * usable name.
+   *
+   * The Basic Information product name (`formData.name`) is deliberately
+   * **not** used here: it is the name of the HotWaterGas product, not a
+   * Steam title, and it must never gate the Steam search or the AI
+   * generation.
+   */
+  const aiProductNameContext = useMemo(() => {
+    const candidateName = typeof steamSearch.selected?.name === 'string'
+      ? steamSearch.selected.name.trim()
+      : '';
+
+    if (candidateName) return candidateName;
+
+    return typeof steamSearchQuery === 'string' ? steamSearchQuery.trim() : '';
+  }, [steamSearch.selected, steamSearchQuery]);
+
   const categoryMenuRef = useRef(null);
   const tagsMenuRef = useRef(null);
   const publisherMenuRef = useRef(null);
@@ -288,14 +695,24 @@ export const ProductForm = ({
     [categories, formData.categoryId]
   );
 
-  const selectedPublisher = useMemo(
-    () => publishers.find((publisher) => publisher.id === formData.publisherId) || null,
-    [publishers, formData.publisherId]
+  const selectedPublisherIds = useMemo(
+    () => normalizeIdList(formData.publisherIds),
+    [formData.publisherIds]
   );
 
-  const selectedDeveloper = useMemo(
-    () => developers.find((developer) => developer.id === formData.developerId) || null,
-    [developers, formData.developerId]
+  const selectedDeveloperIds = useMemo(
+    () => normalizeIdList(formData.developerIds),
+    [formData.developerIds]
+  );
+
+  const selectedPublishers = useMemo(
+    () => publishers.filter((publisher) => selectedPublisherIds.includes(publisher.id)),
+    [publishers, selectedPublisherIds]
+  );
+
+  const selectedDevelopers = useMemo(
+    () => developers.filter((developer) => selectedDeveloperIds.includes(developer.id)),
+    [developers, selectedDeveloperIds]
   );
 
   const filteredCategories = useMemo(() => {
@@ -343,8 +760,27 @@ export const ProductForm = ({
     setErrors(createInitialErrors());
     setUploadErrors({});
     setGalleryInputKey((prev) => prev + 1);
-  }, [initialData]);
 
+    // A different product was loaded. The translation belongs to the
+    // previous product, so it is discarded rather than left to be
+    // applied to the new one.
+    aiDescriptionRequestIdRef.current += 1;
+    aiDescriptionInFlightRef.current = false;
+    setAiDescription(discardAiDescription);
+
+    // The same applies to the Steam selection: one product's selected
+    // App ID must never leak into another product's form session. The
+    // pending search is invalidated too, so its late response cannot
+    // repopulate the candidates for the wrong product.
+    steamSearchRequestIdRef.current += 1;
+    setSteamSearch(resetSteamSearch);
+
+    // The search query belongs to the Steam panel, so it is reset with
+    // it. It is **not** seeded from the product name: the query and the
+    // product name are independent, and the Edit page must not silently
+    // start a search for a name the administrator never typed.
+    setSteamSearchQuery('');
+  }, [initialData]);
   useEffect(() => {
     const loadLookups = async () => {
       setIsLookupLoading(true);
@@ -389,10 +825,161 @@ export const ProductForm = ({
     return () => document.removeEventListener('mousedown', handlePointerDown);
   }, []);
 
+  /**
+   * Search the Steam Store for candidates matching the search query.
+   *
+   * The request is guarded by a monotonic id, so a slow response for an
+   * older query can never replace newer results.
+   *
+   * The query is the **search query**, not the product name. The two are
+   * separate fields now, and the Steam search is driven by the query the
+   * administrator typed into the Steam section.
+   */
+  const handleSearchSteam = async () => {
+    if (!canSearchSteam({
+      productName: steamSearchQuery,
+      isSearching: steamSearch.isSearching
+    })) {
+      return;
+    }
+
+    const requestId = steamSearchRequestIdRef.current + 1;
+    steamSearchRequestIdRef.current = requestId;
+
+    setSteamSearch(startSteamSearch);
+
+    try {
+      const result = await searchSteamGames(steamSearchQuery);
+
+      // A newer search has started in the meantime, or the query
+      // changed: discard this response rather than letting a stale one
+      // overwrite fresher state.
+      if (isStaleSteamResponse(requestId, steamSearchRequestIdRef.current)) return;
+
+      setSteamSearch((prev) => succeedSteamSearch(prev, result));
+    } catch (apiError) {
+      if (isStaleSteamResponse(requestId, steamSearchRequestIdRef.current)) return;
+
+      // A failed search does NOT clear an existing selection: the admin
+      // may have selected a candidate already, and losing it because a
+      // later search failed would be surprising. Only an explicit clear
+      // or a search-query change removes the selection.
+      setSteamSearch((prev) => failSteamSearch(
+        prev,
+        apiError?.message || 'Failed to search Steam. Please try again.'
+      ));
+    }
+  };
+
+  /**
+   * The search query changed.
+   *
+   * The candidates on screen describe a different game, so the selection
+   * and the results are cleared and the administrator must search again.
+   * Otherwise a stale App ID could be sent to the translation endpoint
+   * for a product it does not belong to.
+   *
+   * The **product name** is deliberately *not* touched: the two fields
+   * are independent, and changing the search term never renames the
+   * product.
+   *
+   * ── The draft survives a query change ───────────────────────────────────
+   * The draft describes the game it was generated *from*, and a change of
+   * search term does not change that. The draft therefore stays exactly
+   * where it is, with its own source-game association intact.
+   *
+   * This is the same rule the selection change follows: the selected
+   * Steam game and the generated draft are separate pieces of state, and
+   * the draft is only removed by an explicit discard, a draft
+   * invalidation, or a product switch.
+   */
+  const handleSteamSearchQueryChange = (value) => {
+    setSteamSearchQuery(value);
+
+    // The query changed, so the old candidates describe a different
+    // game: clear the selection and the results, and invalidate any
+    // pending search so its late response is discarded.
+    steamSearchRequestIdRef.current += 1;
+    setSteamSearch(clearSteamSearchForNewName);
+
+    // A pending translation was made for the old query and the old
+    // Steam selection, so it can no longer describe this product.
+    aiDescriptionRequestIdRef.current += 1;
+
+    // The in-flight flag is released: no request is outstanding for the
+    // old query any more.
+    aiDescriptionInFlightRef.current = false;
+
+    // The settled draft is deliberately **kept**. It belongs to the game
+    // it was generated from, and that association does not change when
+    // the search term changes.
+  };
+
+  /**
+   * Select or unselect a Steam candidate.
+   *
+   * The results list is the **single** place the administrator selects
+   * and deselects a game: clicking a candidate toggles the selection, so
+   * clicking the selected candidate again clears it. There is deliberately
+   * no separate "Clear" control — two ways to clear a selection are two
+   * ways to disagree about what is selected.
+   *
+   * The selection is transient: it is request context for the AI
+   * translation endpoint, and it is never part of the product payload.
+   *
+   * ── The draft is NOT invalidated here ────────────────────────────────────
+   * The selected Steam game and the generated draft are **separate pieces
+   * of state**. The draft describes the game it was generated *from*, and
+   * that association does not change when the administrator later points
+   * the selection at a different game.
+   *
+   * So changing — or clearing — the selection leaves the draft exactly
+   * where it is. The draft keeps its own source-game association (the
+   * job's `steamAppId` and `productName`), which is what makes it
+   * impossible for the draft to silently appear to belong to the newly
+   * selected game.
+   *
+   * Only an explicit discard, a draft invalidation, or a product switch
+   * removes a draft.
+   */
+  const handleSelectSteamCandidate = (candidate) => {
+    if (!candidate) return;
+
+    // Selecting invalidates any pending search response, so a late
+    // response cannot replace the candidate list the admin is choosing
+    // from.
+    steamSearchRequestIdRef.current += 1;
+
+    // The same applies to a pending translation: the response would
+    // describe the previously selected game, so it must not replace the
+    // current draft.
+    aiDescriptionRequestIdRef.current += 1;
+
+    setSteamSearch((prev) => toggleSteamCandidate(prev, candidate));
+  };
+
   const handleChange = (event) => {
     const { name, value } = event.target;
     setFormData((prev) => ({ ...prev, [name]: value }));
     setErrors((prev) => ({ ...prev, [name]: '' }));
+
+    // The Steam search query is a **separate field** now, so a change to
+    // the product name no longer touches the Steam candidates or the
+    // selection. The Steam section owns that lifecycle, through
+    // `handleSteamSearchQueryChange`.
+    //
+    // The AI job, however, is still bound to the product: a translation
+    // generated for the previous name describes a different product, so
+    // the settled draft is discarded and the job's applicability is
+    // invalidated. The job's identity is preserved, so it can still be
+    // cancelled or retried.
+    if (name === 'name') {
+      aiDescriptionRequestIdRef.current += 1;
+      aiDescriptionInFlightRef.current = false;
+      setAiDescription(discardAiDescription);
+
+      invalidateApplicability();
+    }
   };
 
   const handleCategoryChange = (event) => {
@@ -419,12 +1006,23 @@ export const ProductForm = ({
     setTagSearchTerm('');
   };
 
-  const handleSelectPublisher = (publisherId) => {
-    setFormData((prev) => ({ ...prev, publisherId }));
-    setErrors((prev) => ({ ...prev, publisherId: '' }));
-    setIsPublisherMenuOpen(false);
-    setPublisherSearchTerm('');
+  /**
+   * Toggle one publisher in the multi-select.
+   * The menu stays open on purpose: the administrator usually picks
+   * several values in a row.
+   */
+  const handleTogglePublisher = (publisherId) => {
+    setFormData((prev) => {
+      const current = normalizeIdList(prev.publisherIds);
+      const next = current.includes(publisherId)
+        ? current.filter((id) => id !== publisherId)
+        : [...current, publisherId];
+      return { ...prev, publisherIds: next };
+    });
+    setErrors((prev) => ({ ...prev, publisherIds: '' }));
   };
+
+  const handleRemovePublisher = (publisherId) => handleTogglePublisher(publisherId);
 
   const handleTogglePublisherMenu = () => {
     setIsPublisherMenuOpen((prev) => !prev);
@@ -434,12 +1032,21 @@ export const ProductForm = ({
     setPublisherSearchTerm('');
   };
 
-  const handleSelectDeveloper = (developerId) => {
-    setFormData((prev) => ({ ...prev, developerId }));
-    setErrors((prev) => ({ ...prev, developerId: '' }));
-    setIsDeveloperMenuOpen(false);
-    setDeveloperSearchTerm('');
+  /**
+   * Toggle one developer in the multi-select, keeping the menu open.
+   */
+  const handleToggleDeveloper = (developerId) => {
+    setFormData((prev) => {
+      const current = normalizeIdList(prev.developerIds);
+      const next = current.includes(developerId)
+        ? current.filter((id) => id !== developerId)
+        : [...current, developerId];
+      return { ...prev, developerIds: next };
+    });
+    setErrors((prev) => ({ ...prev, developerIds: '' }));
   };
+
+  const handleRemoveDeveloper = (developerId) => handleToggleDeveloper(developerId);
 
   const handleToggleDeveloperMenu = () => {
     setIsDeveloperMenuOpen((prev) => !prev);
@@ -474,6 +1081,317 @@ export const ProductForm = ({
         [tier]: { ...prev.systemRequirements[tier], [field]: value }
       }
     }));
+  };
+
+  /* ── AI generation job handlers ─────────────────────────────────────── */
+
+  /**
+   * Start an asynchronous AI description generation.
+   *
+   * This never saves anything and it never awaits the generation. It
+   * validates the request, starts the job, and returns as soon as the
+   * backend has written the row. The job's `Queued` state, its stage and
+   * its eventual result all arrive afterwards — through the REST
+   * reconciliation the context performs.
+   *
+   * ── One control, three situations ────────────────────────────────────────
+   * This is the single generation entry point behind the one
+   * "Regenerate Translation" button. The context decides which
+   * operation it performs:
+   *
+   *   * no job yet → a fresh **create**;
+   *   * a **completed** job → a **retry**, which replaces the visible
+   *     result and keeps the attempt chain readable;
+   *   * a **failed** or **cancelled** job → a fresh **create**.
+   *
+   * The administrator is never asked to discard the previous
+   * translation first: the new result replaces it automatically.
+   *
+   * The Steam App ID is transient request context: it is sent with the
+   * job request and never becomes part of the product payload.
+   */
+  const handleGenerateAiDescription = async () => {
+    // A duplicate request is refused before it is issued.
+    //
+    // The guard is a **ref**, not the state flag: two clicks in the same
+    // tick would both read the same stale value, because React has not
+    // re-rendered yet. The ref is updated synchronously, so the second
+    // click sees it immediately.
+    if (aiDescriptionInFlightRef.current) return;
+
+    // The backend enforces the one-active-job rule too, but the UI must
+    // not issue a doomed request in the first place.
+    if (!canGenerate) return;
+
+    const appId = selectedAppId(steamSearch.selected);
+
+    // The product-name context is the Steam-side identity (the selected
+    // candidate's title, or the search query that produced it) — **not**
+    // `formData.name`. The Basic Information product name is the name of
+    // the HotWaterGas product and must never gate the AI generation.
+    const validation = validateAiJobRequest({
+      productName: aiProductNameContext,
+      steamAppId: appId,
+      operationType,
+      productId
+    });
+
+    if (!validation.ok) {
+      toast.error(validation.reason);
+      return;
+    }
+
+    aiDescriptionInFlightRef.current = true;
+
+    try {
+      await generateJob({
+        productName: aiProductNameContext,
+        steamAppId: appId,
+        operationType,
+        productId
+      });
+    } finally {
+      aiDescriptionInFlightRef.current = false;
+    }
+  };
+
+  /**
+   * Request the cancellation of the current job.
+   *
+   * The Generate control stays disabled until the backend confirms a
+   * terminal cancellation, because a cancel-requested processing job
+   * still holds the upstream request.
+   */
+  const handleCancelAiJob = async () => {
+    await cancelJob();
+  };
+
+  /**
+   * The permanent discard.
+   *
+   * The translation is removed **on the server**: the generated result
+   * and the Admin's edited draft are both cleared, so the translation
+   * does not come back when the page is refreshed or reopened. The job
+   * record itself is preserved — its status, its timestamps, its owner
+   * and its replacement link all survive.
+   *
+   * The local state is cleared **only** after the server confirms the
+   * discard. When the request fails the draft stays on screen and the
+   * error is reported: a rejected discard must never look like a
+   * successful one.
+   *
+   * The product form is left exactly as it was.
+   */
+  const handleDismissAiDescription = async () => {
+    // Invalidate any in-flight request so its response is discarded.
+    aiDescriptionRequestIdRef.current += 1;
+    aiDescriptionInFlightRef.current = false;
+
+    setAiDescription(discardAiDescription);
+
+    const result = await discardDraftPermanently();
+
+    if (!result.ok) {
+      // The server refused the discard. The draft is still there, and
+      // it is still on the server.
+      toast.error(
+        result.error?.message
+          || 'The translation could not be discarded. It is still saved.'
+      );
+      return;
+    }
+
+    toast.success('The translation was discarded and removed from the server.');
+  };
+
+  /**
+   * Ask for confirmation before the translation is permanently
+   * discarded.
+   */
+  const handleRequestAiDescriptionDiscard = () => {
+    setAiDescription(requestAiDescriptionDiscardConfirmation);
+  };
+
+  /**
+   * Keep the translation. The confirmation is dismissed and nothing is
+   * deleted.
+   */
+  const handleCancelAiDescriptionDiscard = () => {
+    setAiDescription(cancelAiDescriptionDiscardConfirmation);
+  };
+
+  /**
+   * Confirm the permanent discard. The request is sent, and the draft
+   * is removed from the server.
+   */
+  const handleConfirmAiDescriptionDiscard = async () => {
+    setAiDescription(confirmAiDescriptionDiscard);
+    await handleDismissAiDescription();
+  };
+
+  /**
+   * The administrator edited the translated text.
+   *
+   * The edit lives in the job state, not in the product form, so editing
+   * can never modify the form prematurely. When a job result is present
+   * the edit also schedules the debounced auto-save.
+   */
+  const handleeditAiDescriptionText = (text) => {
+    if (hasJobResult) {
+      editDraft(text);
+      return;
+    }
+
+    setAiDescription((prev) => editAiDescriptionText(prev, text));
+  };
+
+  /**
+   * Ask for confirmation before an edited translation is replaced.
+   *
+   * The administrator's edits are real work. Replacing them without
+   * asking would be the one failure mode this whole feature exists to
+   * avoid.
+   */
+  const handleRequestAiDescriptionReplace = () => {
+    setAiDescription(requestAiDescriptionReplaceConfirmation);
+  };
+
+  /**
+   * Keep the edited translation. The confirmation is dismissed and
+   * nothing else changes.
+   */
+  const handleCancelAiDescriptionReplace = () => {
+    setAiDescription(cancelAiDescriptionReplaceConfirmation);
+  };
+
+  /**
+   * Confirm the replacement. The edited text is replaced by the fresh
+   * translation.
+   */
+  const handleconfirmAiDescriptionReplace = () => {
+    setAiDescription(confirmAiDescriptionReplace);
+    handleGenerateAiDescription();
+  };
+
+  /**
+   * Apply the reviewed translation to the form fields.
+   *
+   * This is a deliberate action. It fills form fields only — it never
+   * saves, and the product is persisted solely by the form's own save
+   * action.
+   *
+   * `platform` is the platform string the panel resolved from the
+   * Steam-retrieved platform list. It is `null` when Steam stated no
+   * platform, and then the platform field is left untouched: nothing
+   * has been established that could replace it.
+   *
+   * The **product name** is filled in from the draft's own product
+   * name, but only when the Basic Information name is still blank. A
+   * name the administrator typed is never overwritten.
+   *
+   * ── The name comes from the DRAFT, not from the current selection ────────
+   * The draft is a translation of one specific Steam game, and the
+   * administrator may have pointed the selection at a different game
+   * since. Applying the draft must therefore name **the draft's own
+   * source game**, never the currently selected one — otherwise the
+   * product would be renamed to a game the translation does not
+   * describe.
+   *
+   * The draft's name is the one the backend stored inside the draft's
+   * own persisted payload, so it survives a refresh, a navigation, and a
+   * logout and a later login. The search **query** is never used: it is
+   * only the term that was typed to find the game.
+   *
+   * When the draft carries no name — a legacy draft persisted before
+   * the name was stored — the name field is simply left alone: the
+   * patch builder never invents a product name.
+   */
+  const handleApplyAiDescription = (platform) => {
+    // The job's translation is authoritative once the job has produced
+    // a result; before that the legacy translation state holds it.
+    const translation = hasJobResult ? jobTranslation : aiDescription.translation;
+    const text = hasJobResult ? jobEditedDraft : aiDescription.text;
+
+    if (!translation) return;
+
+    // ── The product-scope guard ─────────────────────────────────────────
+    //
+    // This is the one place where the draft reaches the product form, so
+    // it is the one place where the product identity has to be checked.
+    //
+    // The job context is shared across every admin page, so the job on
+    // screen can describe a **different** product. Applying it would
+    // write that other product's description — and, when the name field
+    // is blank, that other product's Steam title — into this product's
+    // form.
+    //
+    // The guard applies to the **job's** draft only. The legacy local
+    // draft is cleared whenever the product changes, so it is already
+    // scoped to this form by construction.
+    //
+    // The guard is a **refusal**, not a repair: the draft is not
+    // re-targeted, and nothing is discarded. The job and its saved
+    // server-side draft are left exactly as they are.
+    if (jobTranslation && !jobDraftAppliesToThisProduct) {
+      toast.error(
+        'This translation belongs to a different product and cannot be applied here. '
+        + 'Generate a new translation for this product.'
+      );
+      return;
+    }
+
+    // The draft's own product name.
+    //
+    // It is read from the draft's persisted payload, so it is the name
+    // that belongs to the translated description being applied — never
+    // the currently selected Steam result, and never the search query.
+    const draftSteamTitle = hasJobResult
+      ? readAiJobProductName(jobTranslation)
+      : readAiJobProductName(aiDescription.translation);
+
+    const patch = buildAiDescriptionApplyPatch(translation, {
+      descriptionText: text,
+      platform,
+      currentProductName: formData.name,
+      steamTitle: draftSteamTitle
+    });
+    if (Object.keys(patch).length === 0) {
+      toast.error('There is nothing in the translation to apply.');
+      return;
+    }
+
+    setFormData((prev) => {
+      const next = { ...prev };
+
+      if (typeof patch.description === 'string') {
+        next.description = patch.description;
+      }
+
+      if (typeof patch.name === 'string') {
+        next.name = patch.name;
+      }
+
+      if (typeof patch.platform === 'string') {
+        next.platform = patch.platform;
+      }
+
+      if (typeof patch.releaseDate === 'string') {
+        next.releaseDate = patch.releaseDate;
+      }
+
+      if (patch.minimum || patch.recommended) {
+        next.systemRequirements = mergeAiDescriptionRequirements(prev.systemRequirements, patch);
+      }
+
+      return next;
+    });
+
+    // The applied fields are now the form's own; the translation's job
+    // is done.
+    setAiDescription(discardAiDescription);
+    discardDraft();
+
+    toast.success('Translation applied to the form. Review it, then save the product.');
   };
 
   const uploadImage = async (file, slotKey) => {
@@ -596,8 +1514,12 @@ export const ProductForm = ({
       }
     }
 
-    if (!formData.publisherId) nextErrors.publisherId = 'Publisher is required.';
-    if (!formData.developerId) nextErrors.developerId = 'Developer is required.';
+    if (normalizeIdList(formData.publisherIds).length === 0) {
+      nextErrors.publisherIds = 'At least one publisher is required.';
+    }
+    if (normalizeIdList(formData.developerIds).length === 0) {
+      nextErrors.developerIds = 'At least one developer is required.';
+    }
     if (!formData.platform.trim()) nextErrors.platform = 'Platform is required.';
 
     if (!formData.cardImage) nextErrors.cardImage = 'Product Card Image is required.';
@@ -612,6 +1534,11 @@ export const ProductForm = ({
     if (!validate()) return;
 
     const tagIds = normalizeTagIds(formData.tagIds);
+    // The junction selections are authoritative. They are de-duplicated so
+    // the payload can never repeat an id, and the first selected entity is
+    // mirrored into the legacy scalar fields the backend still accepts.
+    const publisherIds = normalizeIdList(formData.publisherIds);
+    const developerIds = normalizeIdList(formData.developerIds);
     const discountPct = Number(formData.discountPercentage);
     const finalDiscountPercentage = formData.discountPercentage !== '' && !Number.isNaN(discountPct) && discountPct > 0
       ? discountPct
@@ -639,8 +1566,12 @@ export const ProductForm = ({
       imageUrls: builtImages.map((item) => item.url),
       categoryId: formData.categoryId || null,
       tagIds,
-      publisherId: formData.publisherId || null,
-      developerId: formData.developerId || null,
+      publisherIds,
+      developerIds,
+      // Legacy scalars, kept for backward compatibility only. The backend
+      // derives its own representative value from the id arrays.
+      publisherId: publisherIds[0] || null,
+      developerId: developerIds[0] || null,
       metadata: {
         releaseDate: formData.releaseDate || null,
         platform: formData.platform.trim()
@@ -680,12 +1611,83 @@ export const ProductForm = ({
   return (
     <form className="product-form" onSubmit={handleSubmit}>
 
-      {/* Basic Information */}
+      {/* ── 1. Steam Game Search & AI Description ─────────────────────── */}
+      {/*
+        The Steam search and the AI translation live in one card, and the
+        card owns the Steam *query* field. The product's own name lives
+        in Basic Information, below — the two are independent.
+      */}
+      <SteamAiDescriptionSection
+        searchQuery={steamSearchQuery}
+        onSearchQueryChange={handleSteamSearchQueryChange}
+        canSearch={canSearchSteam({
+          productName: steamSearchQuery,
+          isSearching: steamSearch.isSearching
+        })}
+        isSearching={steamSearch.isSearching}
+        candidates={steamSearch.candidates}
+        selectedCandidate={steamSearch.selected}
+        steamErrorMessage={steamSearch.error}
+        steamEmptyMessage={steamSearch.emptyMessage}
+        hasSearched={steamSearch.hasSearched}
+        onSearch={handleSearchSteam}
+        onSelectCandidate={handleSelectSteamCandidate}
+        hideResults={hideSteamResults}
+        isDisabled={isSubmitting}
+        aiPanelProps={{
+          isGenerating: isJobSubmitting,
+          error: jobError,
+          translation: panelTranslation,
+          draftText: panelDraftText,
+          onDraftTextChange: handleeditAiDescriptionText,
+          onGenerate: handleGenerateAiDescription,
+          onRegenerate: handleGenerateAiDescription,
+          onApply: handleApplyAiDescription,
+          onDismiss: handleDismissAiDescription,
+          canApply: Boolean(panelTranslation) && panelDraftText.trim().length > 0,
+          hasSteamSelection: Boolean(steamSearch.selected),
+          draftSourceAppId,
+          draftSourceName,
+          draftSourceDiffersFromSelection,
+          hasEditedDraft: hasEditedDraft,
+          isConfirmingReplace: aiDescription.isConfirmingReplace,
+          isConfirmingDiscard: aiDescription.isConfirmingDiscard,
+          onRequestReplace: handleRequestAiDescriptionReplace,
+          onConfirmReplace: handleconfirmAiDescriptionReplace,
+          onCancelReplace: handleCancelAiDescriptionReplace,
+          onRequestDiscard: handleRequestAiDescriptionDiscard,
+          onConfirmDiscard: handleConfirmAiDescriptionDiscard,
+          onCancelDiscard: handleCancelAiDescriptionDiscard,
+          isDraftEditable: isDraftEditable,
+          isDiscarding: isJobDiscardingDraft,
+          discardError: jobDiscardError,
+          jobStatus: jobStatus,
+          jobStage: jobStage,
+          jobProgressMessage: jobProgressMessage,
+          jobAttemptCount: jobAttemptCount,
+          jobNextAttemptAt: jobNextAttemptAt,
+          jobCancelRequested: jobCancelRequested,
+          jobErrorCode: jobErrorCode,
+          jobErrorMessage: jobErrorMessage,
+          draftSaveState: draftSaveState,
+          draftSaveExhausted: draftSaveExhausted,
+          onCancelJob: handleCancelAiJob,
+          canGenerate: canGenerate,
+          isCancelling: isJobCancelling,
+          // The derived label and the lifecycle's own disabled state.
+          // The panel renders what the state module derived; it does
+          // not re-derive anything of its own.
+          generationButtonLabel: generationButton.label,
+          generationButtonDisabled: generationButton.disabled
+        }}
+      />
+
+      {/* ── 2. Basic Information ─────────────────────────────────────── */}
       <section className="form-card">
         <h3 className="form-card-title">Basic Information</h3>
         <div className="form-grid">
           <div className="form-field form-field-full">
-            <label className="input-label" htmlFor="field-name">Product Name</label>
+            <label className="input-label" htmlFor="field-name">Product Name (Basic Information)</label>
             <input
               id="field-name"
               className={`form-input ${errors.name ? 'error' : ''}`}
@@ -716,7 +1718,7 @@ export const ProductForm = ({
         </div>
       </section>
 
-      {/* Pricing */}
+      {/* ── 3. Pricing ───────────────────────────────────────────────── */}
       <section className="form-card">
         <h3 className="form-card-title">Pricing</h3>
         <div className="form-grid">
@@ -787,7 +1789,7 @@ export const ProductForm = ({
         )}
       </section>
 
-      {/* ── IMAGES ─────────────────────────────────── */}
+      {/* ── 4. Images ─────────────────────────────────────────────────── */}
       <section className="form-card">
         <h3 className="form-card-title">Images</h3>
 
@@ -1126,25 +2128,28 @@ export const ProductForm = ({
           <div className="form-field">
             <label className="input-label" htmlFor="field-publisher-search">Publisher</label>
             <div
-              className={`search-select ${errors.publisherId ? 'error' : ''} ${isPublisherMenuOpen ? 'open' : ''}`}
+              className={`search-select multi ${errors.publisherIds ? 'error' : ''} ${isPublisherMenuOpen ? 'open' : ''}`}
               ref={publisherMenuRef}
             >
               <button
                 type="button"
                 id="field-publisher-search"
-                className="search-select-trigger"
+                className="search-select-trigger multi"
                 onClick={handleTogglePublisherMenu}
                 disabled={isSubmitting || isLookupLoading}
                 aria-expanded={isPublisherMenuOpen}
+                aria-haspopup="listbox"
               >
-                <span className={`search-select-trigger-text ${selectedPublisher ? '' : 'placeholder'}`}>
-                  {selectedPublisher?.name || 'Select publisher'}
+                <span className={`search-select-trigger-text ${selectedPublishers.length > 0 ? '' : 'placeholder'}`}>
+                  {selectedPublishers.length > 0
+                    ? `${selectedPublishers.length} publisher${selectedPublishers.length > 1 ? 's' : ''} selected`
+                    : 'Select publishers'}
                 </span>
                 <ChevronDown size={16} className="search-select-trigger-icon" />
               </button>
 
               {isPublisherMenuOpen && (
-                <div className="search-select-menu" role="listbox">
+                <div className="search-select-menu">
                   <div className="search-select-search">
                     <Search size={14} className="search-select-search-icon" />
                     <input
@@ -1157,27 +2162,22 @@ export const ProductForm = ({
                     />
                   </div>
 
-                  <div className="search-select-options">
-                    <button
-                      type="button"
-                      className={`search-select-option ${!formData.publisherId ? 'selected' : ''}`}
-                      onClick={() => handleSelectPublisher('')}
-                    >
-                      <span>Unassigned</span>
-                      {!formData.publisherId && <Check size={14} className="search-select-check" />}
-                    </button>
-
+                  <div className="search-select-options" role="listbox" aria-multiselectable="true">
                     {filteredPublishers.map((publisher) => {
-                      const selected = formData.publisherId === publisher.id;
+                      const selected = selectedPublisherIds.includes(publisher.id);
                       return (
                         <button
                           key={publisher.id}
                           type="button"
+                          role="option"
+                          aria-selected={selected}
                           className={`search-select-option ${selected ? 'selected' : ''}`}
-                          onClick={() => handleSelectPublisher(publisher.id)}
+                          onClick={() => handleTogglePublisher(publisher.id)}
                         >
+                          <span className="search-select-option-checkbox" aria-hidden="true">
+                            {selected && <Check size={12} />}
+                          </span>
                           <span>{publisher.name}</span>
-                          {selected && <Check size={14} className="search-select-check" />}
                         </button>
                       );
                     })}
@@ -1189,31 +2189,54 @@ export const ProductForm = ({
                 </div>
               )}
             </div>
-            {errors.publisherId && <span className="input-error-message">{errors.publisherId}</span>}
+
+            {selectedPublishers.length > 0 ? (
+              <div className="selected-tags-chips">
+                {selectedPublishers.map((publisher) => (
+                  <button
+                    key={publisher.id}
+                    type="button"
+                    className="selected-tag-chip"
+                    onClick={() => handleRemovePublisher(publisher.id)}
+                    disabled={isSubmitting}
+                    title={`Remove ${publisher.name}`}
+                  >
+                    <span>{publisher.name}</span>
+                    <X size={12} />
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <span className="input-hint">No publishers selected.</span>
+            )}
+            {errors.publisherIds && <span className="input-error-message">{errors.publisherIds}</span>}
           </div>
 
           <div className="form-field">
             <label className="input-label" htmlFor="field-developer-search">Developer</label>
             <div
-              className={`search-select ${errors.developerId ? 'error' : ''} ${isDeveloperMenuOpen ? 'open' : ''}`}
+              className={`search-select multi ${errors.developerIds ? 'error' : ''} ${isDeveloperMenuOpen ? 'open' : ''}`}
               ref={developerMenuRef}
             >
               <button
                 type="button"
                 id="field-developer-search"
-                className="search-select-trigger"
+                className="search-select-trigger multi"
                 onClick={handleToggleDeveloperMenu}
                 disabled={isSubmitting || isLookupLoading}
                 aria-expanded={isDeveloperMenuOpen}
+                aria-haspopup="listbox"
               >
-                <span className={`search-select-trigger-text ${selectedDeveloper ? '' : 'placeholder'}`}>
-                  {selectedDeveloper?.name || 'Select developer'}
+                <span className={`search-select-trigger-text ${selectedDevelopers.length > 0 ? '' : 'placeholder'}`}>
+                  {selectedDevelopers.length > 0
+                    ? `${selectedDevelopers.length} developer${selectedDevelopers.length > 1 ? 's' : ''} selected`
+                    : 'Select developers'}
                 </span>
                 <ChevronDown size={16} className="search-select-trigger-icon" />
               </button>
 
               {isDeveloperMenuOpen && (
-                <div className="search-select-menu" role="listbox">
+                <div className="search-select-menu">
                   <div className="search-select-search">
                     <Search size={14} className="search-select-search-icon" />
                     <input
@@ -1226,27 +2249,22 @@ export const ProductForm = ({
                     />
                   </div>
 
-                  <div className="search-select-options">
-                    <button
-                      type="button"
-                      className={`search-select-option ${!formData.developerId ? 'selected' : ''}`}
-                      onClick={() => handleSelectDeveloper('')}
-                    >
-                      <span>Unassigned</span>
-                      {!formData.developerId && <Check size={14} className="search-select-check" />}
-                    </button>
-
+                  <div className="search-select-options" role="listbox" aria-multiselectable="true">
                     {filteredDevelopers.map((developer) => {
-                      const selected = formData.developerId === developer.id;
+                      const selected = selectedDeveloperIds.includes(developer.id);
                       return (
                         <button
                           key={developer.id}
                           type="button"
+                          role="option"
+                          aria-selected={selected}
                           className={`search-select-option ${selected ? 'selected' : ''}`}
-                          onClick={() => handleSelectDeveloper(developer.id)}
+                          onClick={() => handleToggleDeveloper(developer.id)}
                         >
+                          <span className="search-select-option-checkbox" aria-hidden="true">
+                            {selected && <Check size={12} />}
+                          </span>
                           <span>{developer.name}</span>
-                          {selected && <Check size={14} className="search-select-check" />}
                         </button>
                       );
                     })}
@@ -1258,7 +2276,27 @@ export const ProductForm = ({
                 </div>
               )}
             </div>
-            {errors.developerId && <span className="input-error-message">{errors.developerId}</span>}
+
+            {selectedDevelopers.length > 0 ? (
+              <div className="selected-tags-chips">
+                {selectedDevelopers.map((developer) => (
+                  <button
+                    key={developer.id}
+                    type="button"
+                    className="selected-tag-chip"
+                    onClick={() => handleRemoveDeveloper(developer.id)}
+                    disabled={isSubmitting}
+                    title={`Remove ${developer.name}`}
+                  >
+                    <span>{developer.name}</span>
+                    <X size={12} />
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <span className="input-hint">No developers selected.</span>
+            )}
+            {errors.developerIds && <span className="input-error-message">{errors.developerIds}</span>}
           </div>
 
           <div className="form-field">

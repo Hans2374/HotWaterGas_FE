@@ -4,6 +4,7 @@ import { ArrowLeft } from 'lucide-react';
 import { toast } from 'sonner';
 import { ProductForm } from '../../components/admin/ProductForm';
 import { SteamKeySummaryMetrics } from '../../components/admin/SteamKeySummaryMetrics';
+import { AI_JOB_OPERATION_TYPES } from '../../utils/aiJobRequest';
 import {
   getAdminProductDetail,
   getAdminSteamKeySummary,
@@ -42,8 +43,17 @@ export const AdminProductEditPage = () => {
       description: product?.description || '',
       price: product?.price ?? '',
       discountPercentage: product?.discountPercentage != null ? String(product.discountPercentage) : '',
-      publisherId: product?.publisherId || '',
-      developerId: product?.developerId || '',
+      // The id arrays are authoritative whenever the property exists, even
+      // when it is empty: an empty array means "no association", so falling
+      // back to the legacy scalar would resurrect a stale association.
+      // The scalar fallback applies only to older responses that lack the
+      // array property entirely.
+      publisherIds: Array.isArray(product?.publisherIds)
+        ? product.publisherIds
+        : (product?.publisherId ? [product.publisherId] : []),
+      developerIds: Array.isArray(product?.developerIds)
+        ? product.developerIds
+        : (product?.developerId ? [product.developerId] : []),
       releaseDate: product?.metadata?.releaseDate ? String(product.metadata.releaseDate).slice(0, 10) : '',
       platform: product?.metadata?.platform || '',
       systemRequirements: {
@@ -182,6 +192,8 @@ export const AdminProductEditPage = () => {
             onSubmit={handleSubmit}
             onCancel={handleGoBack}
             isSubmitting={isSaving}
+            operationType={AI_JOB_OPERATION_TYPES.Edit}
+            productId={id}
           />
         )}
       </div>

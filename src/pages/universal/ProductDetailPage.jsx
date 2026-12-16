@@ -12,8 +12,6 @@ import { useWishlist } from "../../hooks/useWishlist";
 import {
   getProductDetailBySlug,
   getProductRecommendations,
-  getPublishers,
-  getDevelopers,
 } from "../../api/productApi";
 import { getCategories } from "../../api/categoriesApi";
 import { formatCurrency } from "../../utils/formatters";
@@ -105,8 +103,22 @@ export const ProductDetailPage = () => {
   const [recommendationsLoading, setRecommendationsLoading] = useState(false);
   const [recommendationsError, setRecommendationsError] = useState("");
   const [catalogCategories, setCatalogCategories] = useState([]);
-  const [resolvedDeveloperId, setResolvedDeveloperId] = useState(null);
-  const [resolvedPublisherId, setResolvedPublisherId] = useState(null);
+
+  /**
+   * Join a name array into one display string.
+   * Tolerates null/undefined, ignores blanks, de-duplicates, and never
+   * renders a raw array or "[object Object]".
+   */
+  const joinNames = (list) =>
+    (Array.isArray(list) ? list : [])
+      .map((item) => (typeof item === "string" ? item : item?.name || ""))
+      .map((name) => name.trim())
+      .filter(Boolean)
+      .filter((name, index, all) => all.findIndex((other) => other.toLowerCase() === name.toLowerCase()) === index)
+      .join(", ");
+
+  const developerNames = joinNames(product?.developers) || product?.developer || "";
+  const publisherNames = joinNames(product?.publishers) || product?.publisher || "";
 
   useEffect(() => {
     window.scrollTo({ top: 0, left: 0, behavior: "auto" });
@@ -197,49 +209,6 @@ export const ProductDetailPage = () => {
     () => new Set((wishlistItems || []).map((i) => i.productId)),
     [wishlistItems],
   );
-
-  // Resolve publisher/developer IDs by name once product is available
-  useEffect(() => {
-    if (!product?.developer && !product?.publisher) {
-      setResolvedDeveloperId(null);
-      setResolvedPublisherId(null);
-      return;
-    }
-
-    let cancelled = false;
-
-    const resolveIds = async () => {
-      try {
-        const [publishers, developers] = await Promise.all([
-          getPublishers(),
-          getDevelopers(),
-        ]);
-
-        if (cancelled) return;
-
-        const devName = (product.developer || "").trim().toLowerCase();
-        const pubName = (product.publisher || "").trim().toLowerCase();
-
-        const foundDev = developers.find(
-          (d) => (d.name || "").trim().toLowerCase() === devName,
-        );
-        const foundPub = publishers.find(
-          (p) => (p.name || "").trim().toLowerCase() === pubName,
-        );
-
-        setResolvedDeveloperId(foundDev?.id || null);
-        setResolvedPublisherId(foundPub?.id || null);
-      } catch {
-        // silently ignore — links simply won't be shown
-      }
-    };
-
-    resolveIds();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [product?.developer, product?.publisher]);
 
   // Recommendation fetch: separate lifecycle from product detail
   useEffect(() => {
@@ -509,46 +478,14 @@ export const ProductDetailPage = () => {
             <h1 className="product-detail-title">{product.name}</h1>
             <p className="product-detail-meta-inline">
               Nhà phát triển:{" "}
-              {resolvedDeveloperId ? (
-                <span
-                  role="link"
-                  tabIndex={0}
-                  className="product-detail-meta-link"
-                  onClick={() => navigate(`/developers/${resolvedDeveloperId}`)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      navigate(`/developers/${resolvedDeveloperId}`);
-                    }
-                  }}
-                >
-                  {product.developer || "Không xác định"}
-                </span>
-              ) : (
-                <span className="product-detail-meta-value">
-                  {product.developer || "Không xác định"}
-                </span>
-              )}
+              <span className="product-detail-meta-value">
+                {developerNames || "Không xác định"}
+              </span>
               {" — "}
               Nhà phát hành:{" "}
-              {resolvedPublisherId ? (
-                <span
-                  role="link"
-                  tabIndex={0}
-                  className="product-detail-meta-link"
-                  onClick={() => navigate(`/publishers/${resolvedPublisherId}`)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      navigate(`/publishers/${resolvedPublisherId}`);
-                    }
-                  }}
-                >
-                  {product.publisher || "Không xác định"}
-                </span>
-              ) : (
-                <span className="product-detail-meta-value">
-                  {product.publisher || "Không xác định"}
-                </span>
-              )}
+              <span className="product-detail-meta-value">
+                {publisherNames || "Không xác định"}
+              </span>
             </p>
             <ProductImageGallery
               images={(product.images || []).filter((img) => img.displayOrder !== 1)}
