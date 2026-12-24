@@ -643,19 +643,19 @@ export const AiDescriptionDraftSection = ({
       {!hasTranslation && !isBusy && !error && !jobStatus && (
         <p className="ai-draft-status">
           <Info size={14} aria-hidden="true" />
-          Search Steam above and select the game, then translate its store description into
+          Search Steam above and select a game, then translate its store description into
           Vietnamese. Nothing is saved until you apply it and save the product.
         </p>
       )}
 
       {/* ── Steam retrieval hint ────────────────────────────────────────── */}
-      {!hasTranslation && !isBusy && !error && !jobStatus && !hasSteamSelection && (
+      {/*!hasTranslation && !isBusy && !error && !jobStatus && !hasSteamSelection && (
         <p className="ai-draft-status ai-draft-steam-hint">
           <Info size={14} aria-hidden="true" />
           No Steam game is selected. A translation needs the Steam store description as its
           source, so select a game above first.
         </p>
-      )}
+      )*/}
 
       {/* ── The discard failure ─────────────────────────────────────────── */}
       {discardError && (

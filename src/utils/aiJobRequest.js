@@ -352,14 +352,14 @@ export const validateAiJobRequest = ({
     if (!name) {
       return {
         ok: false,
-        reason: 'Enter a product name before generating a description.'
+        reason: 'Select a game first before generating a description.'
       };
     }
 
     if (name.length > AI_JOB_MAX_PRODUCT_NAME_LENGTH) {
       return {
         ok: false,
-        reason: `The product name is too long. Keep it under ${AI_JOB_MAX_PRODUCT_NAME_LENGTH} characters.`
+        reason: `The game name is too long. Keep it under ${AI_JOB_MAX_PRODUCT_NAME_LENGTH} characters.`
       };
     }
   }
@@ -367,7 +367,7 @@ export const validateAiJobRequest = ({
   if (operation === AI_JOB_OPERATION_TYPES.Edit && normalizeAiJobProductId(productId) === null) {
     return {
       ok: false,
-      reason: 'A product is required to regenerate an existing description.'
+      reason: 'A game product is required to regenerate an existing description.'
     };
   }
 
