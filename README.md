@@ -16,8 +16,8 @@ for review before anything is saved to the product.
 * **Node.js** `^20.19.0 || >=22.12.0` (the range Vite 8 requires) and the
   npm that ships with it.
 * A running **ASP.NET Core 8 backend** (`HotWaterGas_BE`) for every API
-  call. The frontend never talks to the Python AI service, to Steam, or
-  to Ollama directly.
+  call. The frontend never talks to the Python AI service, to Steam, to
+  GroqCloud, or to Ollama directly.
 
 ---
 
@@ -28,7 +28,7 @@ time. Only one variable is needed:
 
 | Variable | Required | Notes |
 | --- | --- | --- |
-| `VITE_API_BASE_URL` | yes | Absolute base URL of the .NET backend, e.g. `https://localhost:7140`. **Must not** end with `/api` — the API calls already carry their own `/api/...` prefix. |
+| `VITE_API_BASE_URL` | yes | Absolute base URL of the .NET backend, e.g. `https://localhost:7140`. **Must not** end with `/api` — the API calls already carry their own `/api/...` prefix. This value is baked into the static bundle at build time, so it must be set for the target backend before `npm run build` and cannot be changed at runtime without rebuilding and redeploying. |
 
 Copy `.env.example` to `.env.local` and adjust the value for your
 machine. `.env.local` is git-ignored; `.env.example` is committed and
@@ -50,23 +50,37 @@ silent token refresh on a 401.
 
 ### Architecture
 
-```
-React admin UI  →  ASP.NET Core 8 API  →  Python FastAPI (HotWaterGas_AI)  →  Ollama
+```text
+React/Vite Frontend (this project)
+        |
+        v
+ASP.NET Core Backend
+        |
+        v
+FastAPI AI Service
+        |
+        +------> GroqCloud (production LLM)
+        |
+        +------> Steam retrieval
 ```
 
-**The browser only ever calls the .NET backend.** The Python service and
-the local Ollama model are reachable from the backend alone. The internal
-service token is never sent to the browser, and the frontend contains no
-Python route, no Steam URL, and no Ollama port.
+**The browser only ever calls the .NET backend** (`/api/admin/products/...`
+and `/api/admin/ai-generation-jobs/...`). The Python service, GroqCloud,
+Steam, and the internal service token are reachable from the backend alone;
+the frontend contains no Python route, no Steam URL, no Groq endpoint, and no
+Ollama port. Production generation uses **GroqCloud** via the backend and AI
+service; local development may instead configure the AI service with Ollama
+(see `HotWaterGas_AI/README.md`). No LLM provider is selected or contacted by
+the browser.
 
 ### Endpoints used
 
 | Route | Purpose |
 | --- | --- |
 | `POST /api/admin/products/search-steam-games` | Search the Steam Store for candidates matching the product name. |
-| `POST /api/admin/products/generate-description` | Translate the selected Steam store description into Vietnamese. |
+| `/api/admin/ai-generation-jobs` (create, read, cancel, retry, draft) and the SignalR job notifications | Start and track asynchronous AI description generation and review/save the draft. |
 
-Both are admin-only and go through `src/api/axiosClient.js`.
+Both routes are admin-only and go through `src/api/axiosClient.js`.
 
 ### The flow
 
@@ -77,10 +91,12 @@ Both are admin-only and go through `src/api/axiosClient.js`.
    metascore or a platform, and never Steam's `type` field as proof
    that the candidate is a full game. A candidate is a *pointer* to a
    store app, not a verified fact.
-3. **Translate.** The backend retrieves the English store description
-   from Steam and translates it with the local model. The request body
-   is deliberately minimal — `{ productName, steamAppId }` — so a
-   caller cannot smuggle an instruction into the source text.
+3. **Translate.** The backend queues an AI generation job and the Python
+   service retrieves the English store description from Steam and translates
+   it with the configured provider (GroqCloud in production; optionally local
+   Ollama in development). The request body is deliberately minimal —
+   `{ productName, steamAppId }` — so a caller cannot smuggle an instruction
+   into the source text.
 4. **Review.** The panel shows the translated text (editable), the
    warnings **by their stable code**, the description-source metadata
    (which Steam fields were translated, whether the source was
@@ -143,6 +159,28 @@ contain only pure functions, so the whole lifecycle can be exercised
 offline by the test suite without a bundler, a browser, or a network.
 The React components are strictly presentational: they render and report
 intent through callbacks, and they never call the backend themselves.
+
+---
+
+## Operational considerations
+
+The frontend is a static SPA (built with `npm run build` and deployed as
+static assets); it has no server-side process of its own. Generation latency
+and availability are determined by the backend, the AI service, and their
+dependencies — see `HotWaterGas_BE/README.md` and `HotWaterGas_AI/README.md`.
+
+* **Cold starts.** On hosting plans that sleep idle web services, the first
+  admin request of a session can be slow or fail while the backend and AI
+  service wake up. `VITE_API_BASE_URL` is fixed at build time, so if the
+  backend address changes the bundle must be rebuilt and redeployed.
+* **Timeouts and error messages.** The frontend imposes **no client-side
+  timeout** on AI job requests; the backend enforces the deadline and returns
+  controlled statuses. Error messages are mapped from HTTP status codes with
+  generic fallbacks (for example `502`, `503`, `504`, and network status `0`),
+  so a transient cold-start or upstream failure can show a generic "service
+  unavailable / took too long / check your backend connection" message rather
+  than a provider-specific cause. This is deliberate: upstream details are
+  not exposed to the browser.
 
 ---
 
