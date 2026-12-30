@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Trash2 } from 'lucide-react';
 import './CartItemRow.css';
@@ -10,15 +10,43 @@ export const CartItemRow = ({ item, onQuantityChange, onRemove, isUpdatingQuanti
   const quantity = Number(item.quantity || 1);
   const unitPrice = Number(item.finalPrice || 0);
   const [draftQuantity, setDraftQuantity] = useState(String(quantity));
+  const pendingQuantityRef = useRef(null);
+
+  // No client-side stock cap: the cart API does not expose an available
+  // stock count, so the backend is authoritative (rejections revert the
+  // draft below and surface the backend message via the cart page).
 
   useEffect(() => {
     setDraftQuantity(String(quantity));
   }, [quantity]);
 
+  // If the backend rejects an update, `quantity` (server state) stays at the
+  // old value while the draft shows the attempted value. Once the update
+  // finishes without the quantity changing to the attempted value, revert
+  // the draft so the UI never shows an optimistic quantity that was rejected.
+  useEffect(() => {
+    if (isUpdatingQuantity || pendingQuantityRef.current === null) {
+      return;
+    }
+
+    const pendingQuantity = pendingQuantityRef.current;
+    pendingQuantityRef.current = null;
+
+    if (pendingQuantity !== quantity) {
+      setDraftQuantity(String(quantity));
+    }
+  }, [isUpdatingQuantity, quantity]);
+
   const commitQuantity = (value) => {
     const nextQuantity = Number(value);
     const safeQuantity = Number.isFinite(nextQuantity) && nextQuantity >= 1 ? Math.floor(nextQuantity) : 1;
+
     setDraftQuantity(String(safeQuantity));
+
+    if (safeQuantity !== quantity) {
+      pendingQuantityRef.current = safeQuantity;
+    }
+
     onQuantityChange?.(safeQuantity);
   };
 

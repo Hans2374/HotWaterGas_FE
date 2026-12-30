@@ -204,6 +204,9 @@ export const ProductDetailPage = () => {
   const productId = getProductId(product);
   const wishlisted = productId ? isWishlisted(productId) : false;
   const hasStock = Boolean(product?.hasStock);
+  // Displayed stock is advisory only — the backend revalidates authoritatively.
+  const rawStock = Number(product?.stock);
+  const maxQuantity = Number.isFinite(rawStock) && rawStock > 0 ? Math.floor(rawStock) : null;
 
   const wishlistProductIds = React.useMemo(
     () => new Set((wishlistItems || []).map((i) => i.productId)),
@@ -312,7 +315,7 @@ export const ProductDetailPage = () => {
       if (apiError?.status === 401) {
         navigate("/login", { replace: true });
       } else {
-        toast.error("Không thể thêm vào giỏ hàng");
+        toast.error(apiError?.message || "Không thể thêm vào giỏ hàng");
       }
     } finally {
       setIsCartPending(false);
@@ -332,7 +335,7 @@ export const ProductDetailPage = () => {
   };
 
   const increaseQuantity = () => {
-    setQuantity((prev) => prev + 1);
+    setQuantity((prev) => (maxQuantity !== null ? Math.min(maxQuantity, prev + 1) : prev + 1));
   };
 
   const onQuantityChange = (event) => {
@@ -341,7 +344,7 @@ export const ProductDetailPage = () => {
       setQuantity(1);
       return;
     }
-    setQuantity(next);
+    setQuantity(maxQuantity !== null ? Math.min(maxQuantity, Math.floor(next)) : next);
   };
 
   const handleRatingUpdate = useCallback((averageRating, totalReviews) => {
@@ -578,12 +581,14 @@ export const ProductDetailPage = () => {
                 <input
                   type="number"
                   min="1"
+                  max={maxQuantity ?? undefined}
                   value={quantity}
                   onChange={onQuantityChange}
                 />
                 <button
                   type="button"
                   onClick={increaseQuantity}
+                  disabled={maxQuantity !== null && quantity >= maxQuantity}
                   aria-label="Increase quantity"
                 >
                   +
@@ -745,7 +750,11 @@ export const ProductDetailPage = () => {
                         await addToCart(pid, 1);
                         toast.success("Đã thêm vào giỏ hàng");
                       } catch (e) {
-                        toast.error("Không thể thêm vào giỏ hàng");
+                        if (e?.status === 401) {
+                          navigate("/login", { replace: true });
+                        } else {
+                          toast.error(e?.message || "Không thể thêm vào giỏ hàng");
+                        }
                       }
                     }}
                   />
