@@ -205,8 +205,18 @@ export const ProductDetailPage = () => {
   const wishlisted = productId ? isWishlisted(productId) : false;
   const hasStock = Boolean(product?.hasStock);
   // Displayed stock is advisory only — the backend revalidates authoritatively.
+  // `product.stock` is the backend's available Steam key count (canonical
+  // predicate: Status 0, unassigned, not invalidated) and is the same value
+  // that caps the quantity selector below.
   const rawStock = Number(product?.stock);
   const maxQuantity = Number.isFinite(rawStock) && rawStock > 0 ? Math.floor(rawStock) : null;
+  const availableStock = Number.isFinite(rawStock) && rawStock >= 0 ? Math.floor(rawStock) : 0;
+  const stockBadgeVariant = availableStock === 0
+    ? "out-of-stock"
+    : availableStock <= 10
+      ? "low-stock"
+      : "in-stock";
+  const stockBadgeText = availableStock === 0 ? "Hết key" : `Còn ${availableStock} key`;
 
   const wishlistProductIds = React.useMemo(
     () => new Set((wishlistItems || []).map((i) => i.productId)),
@@ -544,9 +554,9 @@ export const ProductDetailPage = () => {
             <div className="product-detail-stock-row">
               <span className="product-detail-label">Tình trạng:</span>
               <div
-                className={`product-stock-badge ${hasStock ? "in-stock" : "out-of-stock"}`}
+                className={`product-stock-badge ${stockBadgeVariant}`}
               >
-                {hasStock ? "Còn hàng" : "Hết hàng"}
+                {stockBadgeText}
               </div>
             </div>
 
