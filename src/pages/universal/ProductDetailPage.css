@@ -218,9 +218,14 @@
   color: #4ade80;
 }
 
+.product-stock-badge.low-stock {
+  background: #2a1e05;
+  color: #fbbf24;
+}
+
 .product-stock-badge.out-of-stock {
-  background: var(--customer-accent-light);
-  color: var(--customer-accent-hover);
+  background: #2a0a0a;
+  color: #f87171;
 }
 
 .product-detail-price-block {
@@ -324,7 +329,7 @@
   gap: 10px;
 }
 
-@media (max-width: 640px) {
+@media (max-width: 767px) {
   .product-detail-quantity {
     flex-wrap: wrap;
     align-items: flex-start;
@@ -549,7 +554,10 @@
   font-style: italic;
 }
 
-@media (max-width: 1024px) {
+/* Tablet (768px–1099px): stack gallery above purchase panel instead of
+   squeezing the desktop two-column hero into narrow columns. The cover
+   image sits beside the rating/availability/purchase information. */
+@media (max-width: 1099px) {
   .product-detail-hero {
     grid-template-columns: 1fr;
   }
@@ -557,6 +565,19 @@
   .product-detail-purchase {
     border-left: none;
     border-top: 1px solid var(--customer-border);
+    display: grid;
+    grid-template-columns: minmax(220px, 320px) minmax(0, 1fr);
+    column-gap: 16px;
+    align-items: start;
+  }
+
+  .product-detail-hero-image {
+    grid-row: 1 / -1;
+    margin-bottom: 0;
+  }
+
+  .product-detail-rating-row {
+    margin-top: 0;
   }
 
   .requirements-grid {
@@ -564,9 +585,34 @@
   }
 }
 
-@media (max-width: 640px) {
-  .product-detail-purchase h1 {
-    font-size: 24px;
+/* Mobile (below 768px): single column, compact spacing, stacked CTAs. */
+@media (max-width: 767px) {
+  .product-detail-page {
+    padding-inline: 12px;
+    gap: 16px;
+  }
+
+  .product-detail-gallery,
+  .product-detail-purchase,
+  .product-detail-section {
+    padding: 14px;
+  }
+
+  .product-detail-purchase {
+    display: block;
+  }
+
+  .product-detail-hero-image {
+    margin-bottom: 14px;
+  }
+
+  .product-detail-title {
+    font-size: 22px;
+    overflow-wrap: break-word;
+  }
+
+  .product-detail-meta-inline {
+    overflow-wrap: break-word;
   }
 
   .product-detail-final-price {
@@ -776,6 +822,13 @@
 }
 
 /* ── Responsive: tablet ── */
+
+/* Touch devices have no hover, so keep gallery arrows visible/tappable. */
+@media (hover: none) {
+  .pdp-gallery-arrow {
+    opacity: 0.85;
+  }
+}
 
 @media (max-width: 768px) {
   .pdp-gallery-thumb {
